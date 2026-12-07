@@ -30,3 +30,12 @@ CREATE TABLE IF NOT EXISTS order_events (
  status TEXT NOT NULL, occurred_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS orders_restaurant_day ON orders(restaurant_id,business_date,payment_status);
+
+-- Additive migration: preserves existing menus, tables, and orders.
+CREATE TABLE IF NOT EXISTS menu_photos (
+ item_id TEXT PRIMARY KEY REFERENCES menu(id), image_b64 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS restaurant_branding (
+ restaurant_id TEXT PRIMARY KEY REFERENCES restaurants(id),
+ tagline TEXT NOT NULL, logo_b64 TEXT NOT NULL
+);

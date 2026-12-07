@@ -2,7 +2,7 @@
 import sqlite3
 import secrets
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from uuid import uuid4
@@ -83,10 +83,10 @@ class Store:
     def add_table(self,r,label):
         with self.tx(True) as c:
             self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(ident(),r,label.strip(),token()))
-    def menu(self,r,available=False):
+    def menu(self,r,available=False,photos=False):
         with self.tx() as c:
-            return self.rows(c,"SELECT * FROM menu WHERE restaurant_id=?"+(" AND active=1 AND stock>0" if available else "")+" ORDER BY category,name",(r,))
-    def save_item(self,r,name,category,description,price,stock,item_id=None,active=True):
+            return self.rows(c,"SELECT m.*"+(",p.image_b64" if photos else "")+" FROM menu m"+(" LEFT JOIN menu_photos p ON p.item_id=m.id" if photos else "")+" WHERE m.restaurant_id=?"+(" AND m.active=1 AND m.stock>0" if available else "")+" ORDER BY m.category,m.name",(r,))
+    def save_item(self,r,name,category,description,price,stock,item_id=None,active=True,photo_b64=None):
         if not name.strip() or not category.strip() or price<0 or (not item_id and stock<0):
             raise RuleError("Enter a name, category, non-negative price and stock.")
         with self.tx(True) as c:
@@ -95,7 +95,26 @@ class Store:
                     (name,category,description,price,stock,int(active),r,item_id,stock)).rowcount
                 if count!=1: raise RuleError("Menu item not found.")
             else:
-                self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,?)",(ident(),r,name,category,description,price,stock,int(active)))
+                item_id=ident()
+                self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,?)",(item_id,r,name,category,description,price,stock,int(active)))
+            if photo_b64 == "":
+                self.q(c,"DELETE FROM menu_photos WHERE item_id=?",(item_id,))
+            elif photo_b64 is not None:
+                self.q(c,"INSERT INTO menu_photos VALUES (?,?) ON CONFLICT(item_id) DO UPDATE SET image_b64=excluded.image_b64",(item_id,photo_b64))
+            return item_id
+    def branding(self,r):
+        with self.tx() as c:
+            return self.one(c,"SELECT r.name, COALESCE(b.tagline,'') AS tagline, COALESCE(b.logo_b64,'') AS logo_b64 FROM restaurants r LEFT JOIN restaurant_branding b ON b.restaurant_id=r.id WHERE r.id=?",(r,))
+    def save_branding(self,r,name,tagline,logo_b64=None):
+        name,tagline=name.strip(),tagline.strip()
+        if not name or len(name)>100 or len(tagline)>160:
+            raise RuleError("Enter a restaurant name (up to 100 characters) and a tagline (up to 160).")
+        with self.tx(True) as c:
+            if self.q(c,"UPDATE restaurants SET name=? WHERE id=?",(name,r)).rowcount!=1:
+                raise RuleError("Restaurant not found.")
+            previous=self.one(c,"SELECT logo_b64 FROM restaurant_branding WHERE restaurant_id=?",(r,))
+            logo=logo_b64 if logo_b64 is not None else (previous or {}).get("logo_b64","")
+            self.q(c,"INSERT INTO restaurant_branding VALUES (?,?,?) ON CONFLICT(restaurant_id) DO UPDATE SET tagline=excluded.tagline,logo_b64=excluded.logo_b64",(r,tagline,logo))
     def checkout(self, table_token, cart, visit_id, party, request_id):
         if not cart or not 1<=party<=30 or any(type(q)!=int or q<1 or q>100 for q in cart.values()):
             raise RuleError("Choose valid quantities and party size.")
@@ -168,6 +187,13 @@ class Store:
             entry["total_paise"]+=o["total_paise"]
             entry["items"]+=sum(i["qty"] for i in o["items"])
         return sorted(result.values(),key=lambda x:x["table"])
+    def revenue_trend(self,r,day,days=7):
+        end=date.fromisoformat(day)
+        start=end-timedelta(days=days-1)
+        with self.tx() as c:
+            rows=self.rows(c,"SELECT business_date,SUM(total_paise) AS revenue FROM orders WHERE restaurant_id=? AND payment_status='PAID' AND business_date BETWEEN ? AND ? GROUP BY business_date",(r,start.isoformat(),day))
+        values={x["business_date"]:x["revenue"] for x in rows}
+        return [{"Date":(start+timedelta(days=i)).isoformat(),"Test revenue (INR)":values.get((start+timedelta(days=i)).isoformat(),0)/100} for i in range(days)]
     def stats(self,r,day):
         orders=self.paid_orders(r,day)
         visits, dishes={},{}
