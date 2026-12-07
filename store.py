@@ -1,0 +1,181 @@
+"""Smart Dine data layer. All prices are integer paise; all dates use ISO text."""
+import sqlite3
+import secrets
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from pathlib import Path
+from uuid import uuid4
+
+STAGES = ("NEW", "PREPARING", "READY", "SERVED")
+def ident():
+    return uuid4().hex
+def token():
+    return secrets.token_urlsafe(24)
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def today():
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+
+class RuleError(Exception):
+    """An expected business-rule rejection."""
+
+class Store:
+    def __init__(self, url="", path="smart_dine_demo.db"):
+        self.url, self.path = url, path
+    @contextmanager
+    def tx(self, write=False):
+        if self.url:
+            import psycopg
+            from psycopg.rows import dict_row
+            raw = psycopg.connect(self.url, row_factory=dict_row, connect_timeout=10)
+        else:
+            raw = sqlite3.connect(self.path, timeout=15)
+            raw.row_factory = sqlite3.Row
+            raw.execute("PRAGMA foreign_keys=ON")
+            if write:
+                raw.execute("BEGIN IMMEDIATE")
+        try:
+            if self.url:
+                raw.execute("SET search_path TO smart_dine")
+            yield raw
+            raw.commit()
+        except Exception:
+            raw.rollback()
+            raise
+        finally:
+            raw.close()
+    def q(self, c, sql, params=()):
+        return c.execute(sql.replace("?", "%s") if self.url else sql, params)
+    def rows(self, c, sql, params=()):
+        return [dict(r) for r in self.q(c,sql,params).fetchall()]
+    def one(self, c, sql, params=()):
+        r = self.q(c,sql,params).fetchone()
+        return dict(r) if r else None
+    def init(self, restaurant_id, name, seed=False):
+        with self.tx(True) as c:
+            if self.url:
+                self.q(c,"CREATE SCHEMA IF NOT EXISTS smart_dine")
+            for statement in Path(__file__).with_name("schema.sql").read_text().split(";"):
+                if statement.strip():
+                    self.q(c,statement)
+            new = self.q(c,"INSERT INTO restaurants VALUES (?,?) ON CONFLICT(id) DO NOTHING",(restaurant_id,name)).rowcount
+            if new and seed:
+                for n in range(1,7):
+                    self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(ident(),restaurant_id,f"Table {n:02d}",token()))
+                for name,cat,desc,price,stock in [
+                    ("Paneer Tikka","Starters","Tandoor-grilled paneer, peppers & spices",22900,20),
+                    ("Crispy Gobi","Starters","Golden cauliflower with house seasoning",15900,18),
+                    ("Kerala Chicken Curry","Mains","Traditional coconut & spice curry",28900,15),
+                    ("Malabar Biryani","Mains","Fragrant rice, herbs and slow-cooked chicken",29900,12),
+                    ("Veg Fried Rice","Mains","Wok-tossed seasonal vegetables",18900,25),
+                    ("Appam","Sides","Soft rice pancakes with crisp edges",2500,40),
+                    ("Fresh Lime Soda","Drinks","Fresh lime, sparkling water",7900,30),
+                    ("Chocolate Brownie","Desserts","Warm brownie with chocolate sauce",13900,10),
+                ]:
+                    self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,1)",(ident(),restaurant_id,name,cat,desc,price,stock))
+    def table(self, t):
+        with self.tx() as c:
+            return self.one(c,"SELECT t.*,r.name AS restaurant_name FROM dining_tables t JOIN restaurants r ON r.id=t.restaurant_id WHERE t.token=?",(t,))
+    def tables(self,r):
+        with self.tx() as c:
+            return self.rows(c,"SELECT * FROM dining_tables WHERE restaurant_id=? ORDER BY label",(r,))
+    def add_table(self,r,label):
+        with self.tx(True) as c:
+            self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(ident(),r,label.strip(),token()))
+    def menu(self,r,available=False):
+        with self.tx() as c:
+            return self.rows(c,"SELECT * FROM menu WHERE restaurant_id=?"+(" AND active=1 AND stock>0" if available else "")+" ORDER BY category,name",(r,))
+    def save_item(self,r,name,category,description,price,stock,item_id=None,active=True):
+        if not name.strip() or not category.strip() or price<0 or (not item_id and stock<0):
+            raise RuleError("Enter a name, category, non-negative price and stock.")
+        with self.tx(True) as c:
+            if item_id:
+                count=self.q(c,"UPDATE menu SET name=?,category=?,description=?,price_paise=?,stock=stock+?,active=? WHERE restaurant_id=? AND id=? AND stock+?>=0",
+                    (name,category,description,price,stock,int(active),r,item_id,stock)).rowcount
+                if count!=1: raise RuleError("Menu item not found.")
+            else:
+                self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,?)",(ident(),r,name,category,description,price,stock,int(active)))
+    def checkout(self, table_token, cart, visit_id, party, request_id):
+        if not cart or not 1<=party<=30 or any(type(q)!=int or q<1 or q>100 for q in cart.values()):
+            raise RuleError("Choose valid quantities and party size.")
+        with self.tx(True) as c:
+            t=self.one(c,"SELECT * FROM dining_tables WHERE token=?",(table_token,))
+            if not t: raise RuleError("Invalid table QR.")
+            r=t["restaurant_id"]
+            prev=self.one(c,"SELECT * FROM orders WHERE id=? AND table_id=? AND visit_id=?",(request_id,t["id"],visit_id))
+            if prev: return prev
+            items=[]
+            for item_id,qty in sorted(cart.items()):
+                m=self.one(c,"SELECT * FROM menu WHERE restaurant_id=? AND id=? AND active=1 AND stock>=?",(r,item_id,qty))
+                if not m: raise RuleError("An item is no longer available in that quantity. Update your cart.")
+                items.append((item_id,m["name"],qty,m["price_paise"]))
+            total=sum(i[2]*i[3] for i in items)
+            k=token()
+            self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','AWAITING_PAYMENT',?)",
+                (request_id,r,t["id"],k,visit_id,party,now(),total))
+            for i in items:
+                self.q(c,"INSERT INTO order_items VALUES (?,?,?,?,?)",(request_id,*i))
+            return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
+    def order(self,k):
+        with self.tx() as c:
+            o=self.one(c,"SELECT o.*,t.label FROM orders o JOIN dining_tables t ON o.table_id=t.id WHERE o.tracking_token=?",(k,))
+            if o:
+                o["items"]=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(o["id"],))
+                o["events"]=self.rows(c,"SELECT * FROM order_events WHERE order_id=? ORDER BY occurred_at,id",(o["id"],))
+            return o
+    def simulate_payment(self,k,success):
+        """TEST ONLY. Never treats a client flag as evidence of a real payment."""
+        with self.tx(True) as c:
+            lock=" FOR UPDATE" if self.url else ""
+            o=self.one(c,"SELECT * FROM orders WHERE tracking_token=?"+lock,(k,))
+            if not o: raise RuleError("Invalid order.")
+            if o["payment_status"]=="PAID": return
+            if not success:
+                self.q(c,"UPDATE orders SET payment_status='FAILED' WHERE id=?",(o["id"],))
+                return
+            items=self.rows(c,"SELECT * FROM order_items WHERE order_id=? ORDER BY item_id",(o["id"],))
+            for i in items:
+                n=self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=?",
+                    (i["qty"],i["item_id"],o["restaurant_id"],i["qty"])).rowcount
+                if n!=1: raise RuleError("Stock changed. No simulated payment was recorded; please start a fresh order.")
+            ts=now()
+            self.q(c,"UPDATE orders SET payment_status='PAID',payment_ref=?,paid_at=?,business_date=?,status='NEW' WHERE id=?",
+                ("sim_"+ident(),ts,today(),o["id"]))
+            self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),o["id"],"NEW",ts))
+    def paid_orders(self,r,day=None,active=False):
+        with self.tx() as c:
+            sql="SELECT o.*,t.label FROM orders o JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND o.payment_status='PAID'"
+            params=[r]
+            if day: sql+=" AND business_date=?";params.append(day)
+            if active: sql+=" AND status<>'SERVED'"
+            orders=self.rows(c,sql+" ORDER BY created_at DESC",params)
+            for o in orders:
+                o["items"]=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(o["id"],))
+            return orders
+    def advance(self,r,oid,expected):
+        if expected not in STAGES[:-1]: raise RuleError("Order cannot advance.")
+        dest=STAGES[STAGES.index(expected)+1]
+        with self.tx(True) as c:
+            n=self.q(c,"UPDATE orders SET status=? WHERE restaurant_id=? AND id=? AND status=? AND payment_status='PAID'",(dest,r,oid,expected)).rowcount
+            if n!=1: raise RuleError("Order was already updated or is unavailable.")
+            self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,dest,now()))
+    def table_totals(self,r,day):
+        result={}
+        for o in self.paid_orders(r,day):
+            entry=result.setdefault(o["table_id"],{"table":o["label"],"orders":0,"total_paise":0,"items":0})
+            entry["orders"]+=1
+            entry["total_paise"]+=o["total_paise"]
+            entry["items"]+=sum(i["qty"] for i in o["items"])
+        return sorted(result.values(),key=lambda x:x["table"])
+    def stats(self,r,day):
+        orders=self.paid_orders(r,day)
+        visits, dishes={},{}
+        for o in orders:
+            visits[o["visit_id"]]=max(o["party_size"],visits.get(o["visit_id"],0))
+            for i in o["items"]:
+                name=i["name"]
+                dishes[name]=dishes.get(name,0)+i["qty"]
+        return {"orders":len(orders),"customers":sum(visits.values()),"visits":len(visits),
+                "revenue":sum(o["total_paise"] for o in orders),
+                "items":sum(dishes.values()),"dishes":dishes,"records":orders}
