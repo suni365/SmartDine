@@ -1,0 +1,493 @@
+import base64
+import hmac
+import hashlib
+import html
+import io
+import os
+from decimal import Decimal, ROUND_HALF_UP
+from datetime import date
+from urllib.parse import urlencode, quote, urlsplit, urlunsplit
+import pandas as pd
+import qrcode
+import streamlit as st
+from store import Store, RuleError, STAGES, ident, today
+from presentation import encode_image, chime, receipt_pdf
+
+st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
+st.markdown("""<style>
+.block-container {max-width:1200px;padding-top:2rem;padding-bottom:3rem}
+[data-testid="stMetric"] {background:#172638;border:1px solid #284057;border-radius:16px;padding:16px}
+[data-testid="stMetricLabel"] {color:#a8becb}
+[data-testid="stMetricValue"] {color:#7ee9d4}
+.stButton button {min-height:44px;border-radius:12px;font-weight:650}
+[data-testid="stVerticalBlockBorderWrapper"] {border-radius:16px}
+h1,h2,h3 {letter-spacing:-.025em}
+.hero .brand {font-weight:850;letter-spacing:-.035em;font-size:clamp(1.9rem,4vw,3rem);line-height:1.12;color:#8af3de;margin:0;padding:0;overflow-wrap:anywhere}
+.hero .brand span {color:#f3f7fa;font-weight:700}
+.hero {background:radial-gradient(ellipse at top right,#235b51 0%,transparent 55%),linear-gradient(115deg,#172638,#153a39);border:1px solid #315354;border-radius:22px;padding:24px;margin-bottom:20px}
+.hero .hero-title {margin:12px 0 0;padding:0;font-size:1.45rem;font-weight:650;line-height:1.3;color:#f3f7fa}
+.hero p {color:#b7d5d3;margin:5px 0 0}
+.dish-photo {width:100%;height:180px;object-fit:cover;border-radius:13px;background:#263946;display:block}\n.dish-placeholder {height:180px;display:grid;place-items:center;border-radius:13px;background:#263946;font-size:3rem}\n.ready-alert {display:flex;align-items:center;gap:14px;box-sizing:border-box;width:100%;padding:16px;margin:10px 0 14px;background:#123b29;border:1px solid #49dc83;border-radius:14px;color:#dcfce7}
+.ready-light {width:17px;height:17px;flex:0 0 17px;border-radius:50%;background:#4ade80;box-shadow:0 0 12px #4ade80;animation:smartdine-ready-blink 1.4s ease-in-out infinite}
+.ready-alert strong {display:block;font-size:1.18rem;line-height:1.3;color:#dcfce7}
+.ready-alert small {display:block;margin-top:3px;color:#bbf7d0}
+@keyframes smartdine-ready-blink {0%,100% {opacity:1} 50% {opacity:.28}}
+@media(prefers-reduced-motion:reduce){.ready-light{animation:none}}
+[data-testid="stVerticalBlockBorderWrapper"] {border-color:#2c4053}
+.table-badge {display:inline-block;border:1px solid #317a70;border-radius:999px;background:#123a39;color:#b8fff1;padding:8px 14px;font-weight:700;margin:4px 0 10px}
+.hero-logo {width:64px;height:64px;object-fit:contain;border-radius:12px;background:#f4f9f8;float:right;margin-left:12px}
+@media(max-width:600px){.block-container{padding:1rem}.hero{padding:16px}.hero .brand{font-size:clamp(1.65rem,7vw,2.2rem)}.hero .hero-title{font-size:1.2rem}.hero-logo{width:48px;height:48px}.dish-photo,.dish-placeholder{height:168px}}
+</style>""", unsafe_allow_html=True)
+
+def cfg(k,default=""):
+    try: return os.environ.get(k) or st.secrets.get(k,default)
+    except Exception: return os.environ.get(k,default)
+
+dburl=cfg("DATABASE_URL")
+demo=not dburl
+rid=cfg("RESTAURANT_ID","demo-restaurant")
+rname=cfg("RESTAURANT_NAME","AIOLUTION Kitchen")
+_app_url=urlsplit(cfg("APP_URL","http://localhost:8501").strip())
+base=urlunsplit((_app_url.scheme,_app_url.netloc,_app_url.path.rstrip("/")+"/","",""))
+payment_mode=cfg("PAYMENT_MODE","simulation" if demo else "")
+creds={role:cfg(role.upper()+"_PASSWORD",role.lower()+"-demo" if demo else "") for role in ("Owner","Kitchen","Billing")}
+if not demo and (payment_mode!="simulation" or any(len(p)<16 or p.startswith("REPLACE") for p in creds.values()) or len(set(creds.values()))!=3 or not base.startswith("https://") or "YOUR-APP" in base):
+    st.error("Configuration incomplete. Supply three distinct staff passwords (at least 16 characters), HTTPS APP_URL and PAYMENT_MODE=simulation.")
+    st.stop()
+
+@st.cache_resource
+def connect(url,restaurant,name,seed):
+    d=Store(url)
+    d.init(restaurant,name,seed)
+    return d
+
+def database_error_hint(exc):
+    # Never display or log raw exception text: it can contain connection secrets.
+    state = getattr(exc, "sqlstate", None)
+    msg = str(exc).lower()
+    if isinstance(exc, ImportError):
+        return "DB01 — PostgreSQL driver unavailable. Check deployment dependencies."
+    if isinstance(exc, FileNotFoundError):
+        return "DB02 — Database schema file is missing from the deployment."
+    if state in ("28P01", "28000") or any(s in msg for s in ("password authentication failed", "authentication failed", "wrong password", "invalid password", "sasl authentication")):
+        return "DB03 — Database authentication failed. Check the database password and URL encoding."
+    if any(s in msg for s in ("tenant or user not found", "invalid tenant", "tenant not found", "user not found")):
+        return "DB04 — Pooler could not find the project or user. Copy a fresh Session pooler URI from Supabase."
+    if any(s in msg for s in ("invalid connection", "invalid uri", "invalid percent", "invalid dsn", "missing", "invalid port", "unterminated", "invalid integer value", "invalid sslmode")) and not state:
+        return "DB05 — Connection configuration could not be parsed. Check the complete database URI."
+    if state == "42501" or "permission denied" in msg:
+        return "DB06 — Database permissions prevented SmartDine from initializing."
+    if any(s in msg for s in ("could not translate host", "name or service not known", "name resolution", "nodename nor servname")):
+        return "DB07 — Database hostname could not be resolved. Check the Session pooler host."
+    if any(s in msg for s in ("timeout", "timed out", "network is unreachable", "connection refused", "no route to host", "server closed the connection", "connection reset")):
+        return "DB08 — Database network connection failed. Check project health and the Session pooler endpoint."
+    if "ssl" in msg or "tls" in msg or "certificate" in msg:
+        return "DB09 — Database TLS connection failed. Check the SSL configuration."
+    if state and state.startswith(("42", "23")):
+        return "DB10 — Database schema setup failed. Check existing schema and permissions."
+    if isinstance(exc, ValueError):
+        return "DB11 — Database configuration contains an invalid value."
+    return "DB12 — Database initialization failed for another reason."
+
+try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true")
+except Exception as exc:
+    st.error("Database connection or schema setup failed.")
+    st.info(database_error_hint(exc))
+    st.stop()
+
+def money(n): return f"₹{n/100:,.2f}"
+def hero(title,subtitle,restaurant_id=None):
+    brand=db.branding(restaurant_id or rid) or {"name":rname,"tagline":"","logo_b64":""}
+    name=html.escape(brand["name"])
+    tagline=html.escape(brand["tagline"] or subtitle)
+    logo=brand["logo_b64"]
+    logo_html=f'<img class="hero-logo" alt="Restaurant logo" src="data:image/jpeg;base64,{html.escape(logo,quote=True)}">' if logo else ""
+    st.markdown(f'<div class="hero">{logo_html}<h1 class="brand">AIOLUTION <span>SmartDine</span></h1><h2 class="hero-title">{html.escape(title)}</h2><p>{name} · {tagline}</p></div>',unsafe_allow_html=True)
+
+def notice():
+    st.caption("TEST MODE · Simulated Razorpay-style checkout. No real money is collected.")
+    if demo: st.warning("Local demo storage and public demo staff passwords. Do not enter real customer or business data.")
+def fail(e):
+    st.error(str(e) if isinstance(e,RuleError) else "Operation could not be completed. Please retry or contact the administrator.")
+def details(o):
+    for i in o["items"]:
+        st.write(f'{i["qty"]} × {i["name"]} — {money(i["qty"]*i["unit_paise"])}')
+    st.markdown(f'**Total: {money(o["total_paise"])}**')
+
+def track(k):
+    try:
+        initial=db.order(k)
+    except Exception as exc:
+        fail(exc); st.button("Retry order"); return
+    @st.fragment(run_every="5s" if initial and initial["payment_status"]=="PAID" else None)
+    def panel():
+        o=db.order(k)
+        if not o:
+            st.error("Invalid or expired order link.")
+            return
+        st.subheader(f'Order #{o["id"][:8].upper()} · {o["label"]}')
+        if o["payment_status"]!="PAID":
+            st.warning("Awaiting test payment" if o["payment_status"]=="PENDING" else "Test payment failed. Kitchen has not received this order.")
+            details(o)
+            a,b=st.columns(2)
+            if a.button("Simulate payment success",key="pay_"+k,use_container_width=True,type="primary"):
+                try:
+                    db.simulate_payment(k,True)
+                    st.rerun()
+                except Exception as e: fail(e)
+            if b.button("Simulate payment failure",key="fail_"+k,use_container_width=True):
+                try:
+                    db.simulate_payment(k,False)
+                    st.rerun()
+                except Exception as e: fail(e)
+        else:
+            st.success("Test payment confirmed · Sent to kitchen")
+            if o["status"]=="READY":
+                st.markdown(
+                    '<div class="ready-alert" role="status">'
+                    '<span class="ready-light" aria-hidden="true"></span>'
+                    '<div><strong>Ready to be served!</strong>'
+                    '<small>Your food is ready. Enjoy your meal!</small></div></div>',
+                    unsafe_allow_html=True,
+                )
+            step=STAGES.index(o["status"])
+            st.progress((step+1)/4,text=f'Current status: {o["status"].title()}')
+            for idx,label in enumerate(("Order received","Preparing your food","Ready to serve","Served")):
+                st.write(("✅" if idx<=step else "○")+"  "+label)
+            with st.expander("Receipt · simulated payment",expanded=True):
+                details(o)
+                st.caption("Test reference: "+o["payment_ref"])
+                st.download_button("Download PDF test receipt",receipt_pdf(o,(db.branding(o["restaurant_id"]) or {"name":"Smart Dine"})["name"]),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="customer_pdf_"+o["id"])
+            st.caption("Status refreshes every 5 seconds while this page is open.")
+            st.caption("Bookmark this page or use the private tracking link below. Do not share it publicly.")
+            st.link_button("Private order tracking link",base+"?"+urlencode({"order":k}))
+        if st.query_params.get("table"):
+            st.link_button("Return to table menu",base+"?"+urlencode({"table":st.query_params["table"]}))
+    panel()
+
+# Illustrative demo food photos; the restaurant should replace these with its own
+# actual plating photos before a live customer launch.
+DEMO_PHOTOS = {
+    "paneer tikka": ("Paneer_Tikka.jpg", "Charles Haynes", "by-sa/2.0"),
+    "crispy gobi": ("Gobi_65_(cauliflower_fry).jpg", "Alvinjesusyouth", "by-sa/4.0"),
+    "kerala chicken curry": ("Malabari_Chicken_Curry.jpg", "KoyeliC", "by-sa/4.0"),
+    "malabar biryani": ("Malabar_Chicken_Biryani_Kerala_Style.jpg", "Nita Abbey", "by-sa/4.0"),
+    "veg fried rice": ("Kerala_vegetable_fried_rice.jpg", "Ganesh Mohan T", "by-sa/4.0"),
+    "appam": ("Kerala_Appam.jpg", "Hshaji07", "by-sa/4.0"),
+    "fresh lime soda": ("Lemon_lime_soda.jpg", "Corn cheese", "by-sa/4.0"),
+    "chocolate brownie": ("Chocolate_brownie.jpg", "Kumano3", None),
+}
+
+def photo(m):
+    if m.get("image_b64"):
+        st.markdown(f'<img class="dish-photo" src="data:image/jpeg;base64,{html.escape(m["image_b64"],quote=True)}" alt="{html.escape(m["name"],quote=True)}">',unsafe_allow_html=True)
+        return
+    p=DEMO_PHOTOS.get(m["name"].strip().lower())
+    if p:
+        filename=p[0]
+        digest=hashlib.md5(filename.encode(),usedforsecurity=False).hexdigest()
+        encoded=quote(filename)
+        # Wikimedia thumbnail links keep the mobile menu lightweight.
+        url=f"https://upload.wikimedia.org/wikipedia/commons/thumb/{digest[0]}/{digest[:2]}/{encoded}/250px-{encoded}"
+        st.markdown(f'<img class="dish-photo" src="{url}" alt="Illustrative photo of {html.escape(m["name"],quote=True)}" loading="lazy">',unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="dish-placeholder">🍽️</div>',unsafe_allow_html=True)
+
+def set_quantity(item_id, key):
+    qty=int(st.session_state[key])
+    if qty:
+        st.session_state.cart[item_id]=qty
+    else:
+        st.session_state.cart.pop(item_id,None)
+
+def customer(t):
+    hero("Discover your next favourite.", "Fresh flavours · order right from your table",t["restaurant_id"])
+    notice()
+    st.markdown(f'<div class="table-badge">📍 {html.escape(t["label"])}</div>',unsafe_allow_html=True)
+    st.caption("Please confirm this is your table before placing an order.")
+    tkn=t["token"]
+    if st.session_state.get("table_token")!=tkn:
+        st.session_state.update(table_token=tkn,visit=ident(),cart={},party=1,orders=[])
+        st.session_state.pop("checkout_request",None)
+    if st.query_params.get("order"):
+        current=db.order(st.query_params["order"])
+        if not current or current["table_id"]!=t["id"]:
+            del st.query_params["order"]
+            st.rerun()
+        track(st.query_params["order"])
+        if st.button("Start another order"):
+            del st.query_params["order"]; st.rerun()
+        return
+
+    # No timed refresh while guests are typing or choosing quantities.
+    # Every user interaction reruns this page and fetches current stock.
+    try:
+        items=db.menu(t["restaurant_id"],True,photos=True)
+    except Exception as exc:
+        fail(exc)
+        st.button("Retry menu")
+        return
+    cart=st.session_state.cart
+    lookup={m["id"]:m for m in items}
+    unavailable=[k for k,v in cart.items() if k not in lookup or v>lookup[k]["stock"]]
+    for k in unavailable:
+        if k in lookup: cart[k]=min(cart[k],lookup[k]["stock"])
+        else: cart.pop(k,None)
+        st.session_state.pop("qty_"+tkn+"_"+k,None)
+    if unavailable: st.warning("Availability changed. Please review your updated cart.")
+    top=st.columns(2)
+    top[0].metric("Items in your cart",sum(cart.values()))
+    top[1].metric("Current total",money(sum(q*lookup[k]["price_paise"] for k,q in cart.items())))
+    st.number_input("Guests in your party",1,30,key="party")
+    filter_a,filter_b=st.columns([2,1])
+    search=filter_a.text_input("Search dishes",placeholder="Try biryani or brownie",key="search_"+tkn).strip().lower()
+    cats=["All"]+sorted({i["category"] for i in items})
+    cat=filter_b.selectbox("Category",cats,key="category_"+tkn)
+    st.button("Refresh availability",key="refresh_"+tkn)
+    st.caption("Availability is checked again at checkout and test payment. Uploaded restaurant photos are shown when available; other photos are illustrative.")
+    visible=[m for m in items if (cat=="All" or m["category"]==cat) and (not search or search in (m["name"]+" "+m["description"]).lower())]
+    if not items: st.info("The restaurant has no available dishes right now.")
+    elif not visible: st.info("No dishes match your search.")
+    for m in visible:
+        with st.container(border=True):
+            picture,info=st.columns([1,2])
+            with picture: photo(m)
+            with info:
+                st.caption(m["category"])
+                st.markdown("### "+m["name"])
+                st.write(m["description"])
+                st.markdown("**"+money(m["price_paise"])+"**")
+                key="qty_"+tkn+"_"+m["id"]
+                # Initialize before creating the widget; retain cart across filters.
+                st.session_state[key]=cart.get(m["id"],0)
+                st.number_input("Quantity · "+m["name"],min_value=0,max_value=min(m["stock"],100),step=1,key=key,on_change=set_quantity,args=(m["id"],key))
+    st.subheader("🛒 Your order")
+    total=0
+    if not cart: st.info("Choose a quantity on any dish to add it to your cart.")
+    for k,q in cart.items():
+        m=lookup[k]; total+=q*m["price_paise"]
+        st.write(f'{q} × {m["name"]} · {money(q*m["price_paise"])}')
+    st.metric("Total",money(total))
+    if st.button("Continue to test payment",type="primary",disabled=not cart,use_container_width=True):
+        try:
+            request=st.session_state.setdefault("checkout_request",ident())
+            o=db.checkout(tkn,dict(cart),st.session_state.visit,int(st.session_state.party),request)
+            st.session_state.orders.append(o["tracking_token"])
+            st.session_state.cart={}
+            for key in list(st.session_state):
+                if key.startswith("qty_"+tkn+"_"): del st.session_state[key]
+            st.session_state.pop("checkout_request",None)
+            st.query_params["order"]=o["tracking_token"]
+            st.rerun()
+        except RuleError as e:
+            st.session_state.pop("checkout_request",None); fail(e)
+        except Exception as e: fail(e)
+    if st.session_state.orders:
+        st.subheader("Your previous orders in this session")
+        for k in dict.fromkeys(st.session_state.orders):
+            o=db.order(k)
+            if o and st.button(f'#{o["id"][:8].upper()} · {o["status"]}',key="previous_"+k):
+                st.query_params["order"]=k; st.rerun()
+    if not cart and st.button("Start a new dining visit"):
+        st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
+    with st.expander("Illustrative food photo credits"):
+        for filename,author,license_id in DEMO_PHOTOS.values():
+            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
+            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
+
+def staff_login():
+    hero("Restaurant command centre.","Operations, insights and service in sync.")
+    notice()
+    if not st.session_state.get("role"):
+        with st.form("staff_login"):
+            role=st.selectbox("Staff role",list(creds))
+            password=st.text_input("Password",type="password")
+            ok=st.form_submit_button("Sign in",type="primary")
+        if ok:
+            if hmac.compare_digest(password.encode(),creds[role].encode()):
+                st.session_state.role=role;st.rerun()
+            else: st.error("Incorrect credentials.")
+        if demo:
+            st.caption("Local demo credentials: owner-demo / kitchen-demo / billing-demo.")
+            tables=db.tables(rid)
+            if tables:
+                st.link_button("Explore demo customer menu",base+"?"+urlencode({"table":tables[0]["token"]}))
+        st.stop()
+    role=st.session_state.role
+    st.sidebar.caption("SIGNED IN AS "+role.upper())
+    if st.sidebar.button("Sign out"):
+        del st.session_state.role;st.rerun()
+    pages={"Owner":["Overview","Menu & stock","Tables & QR","Branding","Kitchen","Billing"],"Kitchen":["Kitchen"],"Billing":["Billing"]}[role]
+    return st.sidebar.radio("Workspace",pages)
+
+@st.fragment(run_every="5s")
+def overview():
+    st.subheader("Daily performance")
+    d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
+    s=db.stats(rid,d)
+    cols=st.columns(2)
+    cols[0].metric("Test revenue",money(s["revenue"]))
+    cols[1].metric("Paid orders",s["orders"])
+    cols=st.columns(2)
+    cols[0].metric("Guests (estimated)",s["customers"])
+    cols[1].metric("Items ordered",s["items"])
+    st.caption(f'{s["visits"]} paid dining visits · Counts guests once per browser visit per day · refreshed every 5 seconds')
+    if s["dishes"]:
+        data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
+        st.subheader("Popular dishes")
+        st.bar_chart(data,x="Dish",y="Quantity")
+        st.dataframe(data,hide_index=True,use_container_width=True)
+    else: st.info("No paid test orders for this date yet.")
+    st.subheader("Seven-day sales trend")
+    trend=db.revenue_trend(rid,d,7)
+    st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)")
+    if s["orders"]:
+        c=st.columns(2)
+        c[0].metric("Average test order",money(round(s["revenue"]/s["orders"])))
+        c[1].metric("Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—")
+    st.subheader("Order activity")
+    if s["records"]:
+        st.dataframe([{"Order":o["id"][:8],"Table":o["label"],"Status":o["status"],"Amount":money(o["total_paise"])} for o in s["records"]],hide_index=True,use_container_width=True)
+    stock=db.menu(rid)
+    low=[{"Dish":m["name"],"Stock":m["stock"]} for m in stock if m["stock"]<=5]
+    st.subheader("Low-stock alerts")
+    if low: st.dataframe(low,hide_index=True,use_container_width=True)
+    else: st.success("No low-stock alerts.")
+
+@st.fragment(run_every="5s")
+def kitchen():
+    st.subheader("Kitchen live queue")
+    st.caption("Only paid test orders appear here. Auto-refresh every 5 seconds.")
+    orders=db.paid_orders(rid,active=True)
+    sound=st.toggle("Enable new-order sound",key="kitchen_sound")
+    test=st.button("Test sound",key="test_sound") if sound else False
+    current={o["id"] for o in orders}
+    previous=st.session_state.get("kitchen_seen_"+rid)
+    arrived=current-previous if previous is not None else set()
+    st.session_state["kitchen_seen_"+rid]=current
+    if arrived:
+        st.success(f"{len(arrived)} new paid order(s) received.")
+    if sound and (arrived or test):
+        st.audio(chime(),format="audio/wav",autoplay=True)
+        st.caption("If your browser blocks automatic sound, press Play. Keep this tab open.")
+    c=st.columns(3)
+    for col,status in zip(c,STAGES[:3]): col.metric(status.title(),sum(o["status"]==status for o in orders))
+    if not orders: st.info("No active paid orders. New orders will appear automatically.")
+    for o in sorted(orders,key=lambda x:x["created_at"]):
+        with st.container(border=True):
+            st.markdown(f'### {o["label"]} · #{o["id"][:8].upper()}')
+            st.caption("PAID (TEST) · "+o["status"])
+            details(o)
+            next_status=STAGES[STAGES.index(o["status"])+1]
+            if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
+                try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
+                except Exception as e: fail(e)
+
+@st.fragment(run_every="5s")
+def billing():
+    st.subheader("Billing & payment records")
+    day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
+    orders=db.paid_orders(rid,day)
+    st.metric("Total simulated collections",money(sum(o["total_paise"] for o in orders)))
+    if not orders: st.info("No paid test receipts yet.")
+    else:
+        st.markdown("### Table-wise daily collections")
+        totals=db.table_totals(rid,day)
+        table_data=pd.DataFrame([{"Table":x["table"],"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
+        st.dataframe(table_data,hide_index=True,use_container_width=True)
+        st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
+        st.markdown("### Individual order receipts")
+    restaurant_name=(db.branding(rid) or {"name":rname})["name"]
+    for o in orders:
+        with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
+            details(o)
+            st.caption("PAID (TEST) · "+o["payment_ref"])
+            receipt="AIOLUTION SMART DINE — TEST RECEIPT\n"+o["label"]+"\n"+"\n".join(f'{i["qty"]} x {i["name"]} @ {money(i["unit_paise"])}' for i in o["items"])+"\nTotal "+money(o["total_paise"])+"\nSIMULATION — NOT A TAX INVOICE"
+            st.download_button("Download test receipt",receipt,file_name=f'receipt-{o["id"][:8]}.txt',key="receipt_"+o["id"])
+            st.download_button("Download PDF test receipt",receipt_pdf(o,restaurant_name),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="pdf_"+o["id"])
+
+def inventory():
+    st.subheader("Menu & inventory")
+    if st.session_state.pop("inventory_saved",False): st.success("Dish saved successfully.")
+    st.caption("Stock at zero is automatically hidden from the customer menu. Changes apply to future orders.")
+    items=db.menu(rid,photos=True)
+    chosen=st.selectbox("Select a dish to edit",["new"]+[m["id"] for m in items],format_func=lambda x:"＋ Add a new dish" if x=="new" else next(m["name"]+" · "+str(m["stock"])+" in stock" for m in items if m["id"]==x))
+    m=next((m for m in items if m["id"]==chosen),None)
+    with st.form("item_"+chosen,clear_on_submit=True):
+        if m: st.info(f'Current stock: {m["stock"]} portions')
+        name=st.text_input("Dish name",m["name"] if m else "")
+        cat=st.text_input("Category",m["category"] if m else "Mains")
+        desc=st.text_area("Description",m["description"] if m else "")
+        p=st.number_input("Price (₹)",min_value=0.0,value=m["price_paise"]/100 if m else 0.0,step=1.0)
+        stock=st.number_input("Stock adjustment (+ add / − remove)" if m else "Initial stock",min_value=-100000 if m else 0,max_value=100000,value=0,step=1)
+        active=st.checkbox("Visible when in stock",value=bool(m["active"]) if m else True)
+        if m and m.get("image_b64"):
+            st.image(base64.b64decode(m["image_b64"]),width=180,caption="Current uploaded photo")
+        upload=st.file_uploader("Upload or replace dish photo (optional, max 5 MB)",type=["jpg","jpeg","png","webp"],key="photo_"+chosen)
+        remove=st.checkbox("Remove uploaded photo",disabled=not bool(m and m.get("image_b64")),key="remove_photo_"+chosen)
+        if st.form_submit_button("Save dish",type="primary"):
+            try:
+                if upload and remove:
+                    raise RuleError("Choose either replacement or removal, not both.")
+                image=encode_image(upload.getvalue()) if upload else ("" if remove else None)
+                db.save_item(rid,name,cat,desc,int((Decimal(str(p))*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP)),int(stock),m["id"] if m else None,active,photo_b64=image)
+                st.session_state["inventory_saved"]=True
+                st.rerun()
+            except Exception as e: fail(e)
+    st.dataframe([{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items],hide_index=True,use_container_width=True)
+
+def branding_ui():
+    st.subheader("Restaurant branding")
+    if st.session_state.pop("branding_saved",False): st.success("Branding saved.")
+    b=db.branding(rid)
+    with st.form("branding",clear_on_submit=True):
+        name=st.text_input("Restaurant display name",b["name"],max_chars=100)
+        tagline=st.text_input("Tagline",b["tagline"],max_chars=160)
+        if b["logo_b64"]: st.image(base64.b64decode(b["logo_b64"]),width=120,caption="Current logo")
+        upload=st.file_uploader("Upload or replace restaurant logo (max 5 MB)",type=["png","jpg","jpeg","webp"])
+        remove=st.checkbox("Remove logo",disabled=not bool(b["logo_b64"]))
+        if st.form_submit_button("Save branding",type="primary"):
+            try:
+                if upload and remove: raise RuleError("Choose either replacement or removal, not both.")
+                image=encode_image(upload.getvalue(),(400,400)) if upload else ("" if remove else None)
+                db.save_branding(rid,name,tagline,image)
+                st.session_state["branding_saved"]=True
+                st.rerun()
+            except Exception as e: fail(e)
+
+def tables_ui():
+    st.subheader("Table QR codes")
+    st.caption("Set APP_URL to the final deployed HTTPS address before printing.")
+    with st.form("new_table"):
+        label=st.text_input("Table name / number")
+        if st.form_submit_button("Create table"):
+            if not label.strip(): st.error("Enter a table name.")
+            else:
+                try: db.add_table(rid,label); st.rerun()
+                except Exception as e: fail(e)
+    for t in db.tables(rid):
+        with st.container(border=True):
+            st.subheader(t["label"])
+            url=base+"?"+urlencode({"table":t["token"]})
+            qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=12,border=4)
+            qr.add_data(url); qr.make(fit=True)
+            buf=io.BytesIO(); qr.make_image(fill_color="black",back_color="white").save(buf,format="PNG")
+            st.image(buf.getvalue(),width=320)
+            st.caption("Scan with your phone camera, or copy the customer link below.")
+            st.code(url,language=None)
+            st.download_button("Download QR PNG",buf.getvalue(),file_name=f'table-{t["id"][:8]}.png',mime="image/png",key="qr_"+t["id"])
+            st.link_button("Open customer menu",url)
+
+if st.query_params.get("table"):
+    t=db.table(st.query_params["table"])
+    if t: customer(t)
+    else: st.error("Invalid table QR.");st.stop()
+elif st.query_params.get("order"):
+    o=db.order(st.query_params["order"])
+    hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();track(st.query_params["order"])
+else:
+    page=staff_login()
+    {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui}[page]()
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.4.1")
+
+
