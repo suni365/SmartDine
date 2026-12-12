@@ -102,6 +102,28 @@ class Store:
             elif photo_b64 is not None:
                 self.q(c,"INSERT INTO menu_photos VALUES (?,?) ON CONFLICT(item_id) DO UPDATE SET image_b64=excluded.image_b64",(item_id,photo_b64))
             return item_id
+    def set_stock(self,r,item_id,new_stock,expected_stock=None):
+        """Set the exact stock count for one restaurant's menu item.
+
+        The optional expected count protects against replacing a stock count
+        changed by a concurrent order or another owner edit.
+        """
+        if isinstance(new_stock,bool) or not isinstance(new_stock,int) or new_stock<0 or new_stock>100000:
+            raise RuleError("Stock must be a whole number between 0 and 100000.")
+        if expected_stock is not None and (isinstance(expected_stock,bool) or not isinstance(expected_stock,int) or expected_stock<0):
+            raise RuleError("Invalid previous stock count.")
+        with self.tx(True) as c:
+            if expected_stock is None:
+                updated=self.q(c,"UPDATE menu SET stock=? WHERE restaurant_id=? AND id=?",(new_stock,r,item_id)).rowcount
+            else:
+                updated=self.q(c,"UPDATE menu SET stock=? WHERE restaurant_id=? AND id=? AND stock=?",
+                    (new_stock,r,item_id,expected_stock)).rowcount
+            if updated!=1:
+                if not self.one(c,"SELECT id FROM menu WHERE restaurant_id=? AND id=?",(r,item_id)):
+                    raise RuleError("Dish not found for this restaurant.")
+                raise RuleError("Stock changed since this page loaded. Refresh and try again.")
+            return new_stock
+
     def branding(self,r):
         with self.tx() as c:
             return self.one(c,"SELECT r.name, COALESCE(b.tagline,'') AS tagline, COALESCE(b.logo_b64,'') AS logo_b64 FROM restaurants r LEFT JOIN restaurant_branding b ON b.restaurant_id=r.id WHERE r.id=?",(r,))
