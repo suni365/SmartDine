@@ -77,8 +77,11 @@ class Enhancements(unittest.TestCase):
         m=self.db.menu("a")[0]
         o=self.db.checkout(t["token"],{m["id"]:1},ident(),1,ident())
         self.db.simulate_payment(o["tracking_token"],True)
+        with self.db.tx(True) as c:
+            self.db.q(c,"DROP TABLE closed_checkouts")
         self.db.init("a","Cafe A",True)
         self.assertEqual(self.db.order(o["tracking_token"])["status"],"NEW")
+        self.assertFalse(self.db.order(o["tracking_token"])["checkout_closed"])
         self.assertEqual(self.db.table(t["token"])["id"],t["id"])
         self.assertIsNone(self.db.menu("a",photos=True)[0]["image_b64"])
     def test_sound(self):

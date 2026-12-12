@@ -39,3 +39,7 @@ CREATE TABLE IF NOT EXISTS restaurant_branding (
  restaurant_id TEXT PRIMARY KEY REFERENCES restaurants(id),
  tagline TEXT NOT NULL, logo_b64 TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS closed_checkouts (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id)
+);

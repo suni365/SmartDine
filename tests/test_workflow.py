@@ -53,6 +53,48 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.db.paid_orders("b"),[])
         foreign=self.db.menu("b")[0]
         with self.assertRaises(RuleError):self.db.checkout(self.t["token"],{foreign["id"]:1},ident(),1,ident())
+    def test_parallel_checkout_and_payment_retries(self):
+        request=ident()
+        stock=self.stock()
+        with ThreadPoolExecutor(4) as pool:
+            orders=list(pool.map(lambda _: self.order(req=request),range(8)))
+            self.assertEqual(len({o["tracking_token"] for o in orders}),1)
+            k=orders[0]["tracking_token"]
+            list(pool.map(lambda _: self.db.simulate_payment(k,True),range(8)))
+        self.assertEqual(self.stock(),stock-1)
+        self.assertEqual(len(self.db.order(k)["events"]),1)
+        self.assertEqual(len(self.db.paid_orders("a",active=True)),1)
+        with self.assertRaises(RuleError):
+            self.order(qty=2,req=request)
+
+    def test_closed_checkout_cannot_be_paid_after_editing(self):
+        o=self.order()
+        k=o["tracking_token"]
+        self.db.simulate_payment(k,False)
+        self.assertEqual(self.db.order(k)["total_paise"],o["total_paise"])
+        self.db.abandon_checkout(k)
+        self.db.abandon_checkout(k)
+        with self.assertRaises(RuleError):
+            self.db.simulate_payment(k,True)
+        replacement=self.order(qty=2)
+        self.db.simulate_payment(replacement["tracking_token"],True)
+        self.assertEqual([row["id"] for row in self.db.paid_orders("a")],[replacement["id"]])
+
+    def test_parallel_orders_from_separate_tables(self):
+        other=self.db.tables("a")[1]
+        stock=self.stock()
+        def place(table):
+            o=self.db.checkout(table["token"],{self.m["id"]:1},ident(),1,ident())
+            self.db.simulate_payment(o["tracking_token"],True)
+            return o
+        with ThreadPoolExecutor(2) as pool:
+            orders=list(pool.map(place,[self.t,other]))
+        followup=place(self.t)
+        self.assertEqual({o["id"] for o in self.db.paid_orders("a")},
+                         {o["id"] for o in [*orders,followup]})
+        self.assertEqual(self.db.paid_orders("b"),[])
+        self.assertEqual(self.stock(),stock-3)
+
     def test_concurrent_last_portion(self):
         n=self.stock()
         self.db.save_item("a",self.m["name"],self.m["category"],self.m["description"],self.m["price_paise"],1-n,self.m["id"])
