@@ -80,6 +80,23 @@ h1,h2,h3 {letter-spacing:-.025em}
 @media(max-width:600px){.sd-kpi{min-height:94px;padding:12px 14px}.sd-kpi-value{font-size:1.4rem}}
 /* Keep the optional native dark appearance readable. */
 @media(prefers-color-scheme:dark){.stApp{background:var(--background-color);color:var(--text-color)}[data-testid="stVerticalBlockBorderWrapper"]{background:var(--secondary-background-color);border-color:#64748b66}}
+
+.table-badge {background:#9a3412;color:#ffffff;border:1px solid #9a3412;font-weight:800;border-radius:9px}
+.sd-order-head {background:#172554;color:#ffffff;border-radius:10px;padding:12px;margin:6px 0 10px;font-weight:750}
+.sd-status {display:inline-block;padding:8px 14px;border-radius:8px;color:#ffffff;font-weight:800;margin:4px 0 10px}
+.sd-status-new {background:#1d4ed8}
+.sd-status-preparing {background:#c2410c}
+.sd-status-ready {background:#15803d}
+.sd-status-served {background:#475569}
+.sd-receipt {background:#eff6ff;color:#172554;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;margin:8px 0 12px}
+.sd-receipt-row {display:flex;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid #cbd5e1;color:#172554;font-weight:650}
+.sd-receipt-total {display:flex;justify-content:space-between;gap:12px;background:#075e54;color:#ffffff;padding:14px;font-weight:800}
+[class*="st-key-kitchen_new_"] button {background:#1d4ed8!important;border-color:#1d4ed8!important;color:#fff!important}
+[class*="st-key-kitchen_preparing_"] button {background:#c2410c!important;border-color:#c2410c!important;color:#fff!important}
+[class*="st-key-kitchen_ready_"] button {background:#15803d!important;border-color:#15803d!important;color:#fff!important}
+[class*="st-key-billing_order_"] [data-testid="stExpander"] summary {background:#9a3412;color:#fff;border-radius:8px;font-weight:800}
+[class*="st-key-billing_order_"] [data-testid="stExpander"] summary p,
+[class*="st-key-billing_order_"] [data-testid="stExpander"] summary svg {color:#fff!important;font-weight:800}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -155,10 +172,21 @@ def notice():
     if demo: st.warning("Local demo storage and public demo staff passwords. Do not enter real customer or business data.")
 def fail(e):
     st.error(str(e) if isinstance(e,RuleError) else "Operation could not be completed. Please retry or contact the administrator.")
+def table_badge(label):
+    st.markdown(f'<div class="table-badge">{html.escape(str(label))}</div>',unsafe_allow_html=True)
+
+def status_badge(status):
+    labels={"NEW":"New order","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
+    tone=status.lower() if status in labels else "served"
+    st.markdown(f'<div class="sd-status sd-status-{tone}">{html.escape(labels.get(status,str(status)))}</div>',unsafe_allow_html=True)
+
+def styled_tables(data):
+    frame=pd.DataFrame(data)
+    return frame.style.set_properties(subset=["Table"],**{"background-color":"#9a3412","color":"#ffffff","font-weight":"bold"}) if "Table" in frame.columns else frame
+
 def details(o):
-    for i in o["items"]:
-        st.write(f'{i["qty"]} × {i["name"]} — {money(i["qty"]*i["unit_paise"])}')
-    st.markdown(f'**Total: {money(o["total_paise"])}**')
+    rows="".join(f'<div class="sd-receipt-row"><span>{html.escape(str(i["qty"]))} × {html.escape(i["name"])}</span><span>{html.escape(money(i["qty"]*i["unit_paise"]))}</span></div>' for i in o["items"])
+    st.markdown(f'<div class="sd-receipt">{rows}<div class="sd-receipt-total"><span>Total</span><span>{html.escape(money(o["total_paise"]))}</span></div></div>',unsafe_allow_html=True)
 
 def install_checkout_guard():
     # Capture taps in the browser before the Streamlit round trip.
@@ -206,7 +234,8 @@ def track(k, *, inline=False):
             return
         action=st.session_state.get("payment_action")
         busy=bool(action and action[0]==k)
-        st.subheader(f'Order #{o["id"][:8].upper()} · {o["label"]}')
+        table_badge(o["label"])
+        st.subheader(f'Order #{o["id"][:8].upper()}')
         st.caption("Simulated payment · No money collected through Razorpay")
         if o["payment_status"]!="PAID":
             attempt=st.session_state.get("payment_attempt",0)
@@ -514,7 +543,7 @@ def overview():
         kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
-        st.dataframe([{"Order":o["id"][:8],"Table":o["label"],"Status":o["status"],"Amount":money(o["total_paise"])} for o in s["records"]],hide_index=True,use_container_width=True)
+        st.dataframe(styled_tables([{"Order":o["id"][:8],"Table":o["label"],"Status":o["status"],"Amount":money(o["total_paise"])} for o in s["records"]]),hide_index=True,use_container_width=True)
     stock=db.menu(rid)
     low=[{"Dish":m["name"],"Stock":m["stock"]} for m in stock if m["stock"]<=5]
     st.subheader("Low-stock alerts")
@@ -542,13 +571,16 @@ def kitchen():
     if not orders: st.info("No active paid orders. New orders will appear automatically.")
     for o in sorted(orders,key=lambda x:x["created_at"]):
         with st.container(border=True):
-            st.markdown(f'### {o["label"]} · #{o["id"][:8].upper()}')
-            st.caption("PAID (TEST) · "+o["status"])
+            table_badge(o["label"])
+            st.markdown(f'### Order #{o["id"][:8].upper()}')
+            status_badge(o["status"])
+            st.caption("PAID (TEST)")
             details(o)
             next_status=STAGES[STAGES.index(o["status"])+1]
-            if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
-                try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
-                except Exception as e: fail(e)
+            with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
+                if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
+                    try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
+                    except Exception as e: fail(e)
 
 @st.fragment(run_every="5s")
 def billing():
@@ -561,18 +593,22 @@ def billing():
         st.markdown("### Table-wise daily collections")
         totals=db.table_totals(rid,day)
         table_data=pd.DataFrame([{"Table":x["table"],"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
-        st.dataframe(table_data,hide_index=True,use_container_width=True)
+        st.dataframe(styled_tables(table_data),hide_index=True,use_container_width=True)
         st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
         st.markdown("### Individual order receipts")
     restaurant_name=(db.branding(rid) or {"name":rname})["name"]
     st.write(restaurant_name)
     for o in orders:
-        with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
-            details(o)
-            st.caption("PAID (TEST) · "+o["payment_ref"])
-            receipt="AIOLUTION SMART DINE — TEST RECEIPT\n"+restaurant_name+"\n"+o["label"]+"\n"+"\n".join(f'{i["qty"]} x {i["name"]} @ {money(i["unit_paise"])}' for i in o["items"])+"\nTotal "+money(o["total_paise"])+"\nSIMULATION — NOT A TAX INVOICE"
-            st.download_button("Download test receipt",receipt,file_name=f'receipt-{o["id"][:8]}.txt',key="receipt_"+o["id"])
-            st.download_button("Download PDF test receipt",receipt_pdf(o,restaurant_name),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="pdf_"+o["id"])
+        with st.container(key="billing_order_"+o["id"]):
+            with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
+                table_badge(o["label"])
+                st.markdown(f'<div class="sd-order-head">Order #{html.escape(o["id"][:8].upper())} · PAID (TEST)</div>',unsafe_allow_html=True)
+                details(o)
+                st.caption("PAID (TEST) · "+o["payment_ref"])
+                receipt="AIOLUTION SMART DINE — TEST RECEIPT\n"+restaurant_name+"\n"+o["label"]+"\n"+"\n".join(f'{i["qty"]} x {i["name"]} @ {money(i["unit_paise"])}' for i in o["items"])+"\nTotal "+money(o["total_paise"])+"\nSIMULATION — NOT A TAX INVOICE"
+                st.download_button("Download test receipt",receipt,file_name=f'receipt-{o["id"][:8]}.txt',key="receipt_"+o["id"])
+                st.download_button("Download PDF test receipt",receipt_pdf(o,restaurant_name),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="pdf_"+o["id"])
+
 
 def inventory():
     st.subheader("Menu & inventory")
@@ -656,7 +692,7 @@ def tables_ui():
                 except Exception as e: fail(e)
     for t in db.tables(rid):
         with st.container(border=True):
-            st.subheader(t["label"])
+            table_badge(t["label"])
             url=base+"?"+urlencode({"table":t["token"]})
             qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=12,border=4)
             qr.add_data(url); qr.make(fit=True)
