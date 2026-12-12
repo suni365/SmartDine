@@ -122,17 +122,29 @@ class Store:
             t=self.one(c,"SELECT * FROM dining_tables WHERE token=?",(table_token,))
             if not t: raise RuleError("Invalid table QR.")
             r=t["restaurant_id"]
-            prev=self.one(c,"SELECT * FROM orders WHERE id=? AND table_id=? AND visit_id=?",(request_id,t["id"],visit_id))
+            def existing():
+                prev=self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
+                if prev:
+                    saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
+                    if (prev["restaurant_id"],prev["table_id"],prev["visit_id"],prev["party_size"]) != (r,t["id"],visit_id,party) or {i["item_id"]:i["qty"] for i in saved} != cart:
+                        raise RuleError("This checkout belongs to a different order.")
+                return prev
+
+            prev=existing()
             if prev: return prev
             items=[]
             for item_id,qty in sorted(cart.items()):
                 m=self.one(c,"SELECT * FROM menu WHERE restaurant_id=? AND id=? AND active=1 AND stock>=?",(r,item_id,qty))
-                if not m: raise RuleError("An item is no longer available in that quantity. Update your cart.")
+                if not m:
+                    prev=existing()
+                    if prev: return prev
+                    raise RuleError("An item is no longer available in that quantity. Update your cart.")
                 items.append((item_id,m["name"],qty,m["price_paise"]))
             total=sum(i[2]*i[3] for i in items)
             k=token()
-            self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','AWAITING_PAYMENT',?)",
-                (request_id,r,t["id"],k,visit_id,party,now(),total))
+            inserted=self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','AWAITING_PAYMENT',?) ON CONFLICT(id) DO NOTHING",
+                (request_id,r,t["id"],k,visit_id,party,now(),total)).rowcount
+            if not inserted: return existing()
             for i in items:
                 self.q(c,"INSERT INTO order_items VALUES (?,?,?,?,?)",(request_id,*i))
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
@@ -140,9 +152,19 @@ class Store:
         with self.tx() as c:
             o=self.one(c,"SELECT o.*,t.label FROM orders o JOIN dining_tables t ON o.table_id=t.id WHERE o.tracking_token=?",(k,))
             if o:
+                o["checkout_closed"]=bool(self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)))
                 o["items"]=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(o["id"],))
                 o["events"]=self.rows(c,"SELECT * FROM order_events WHERE order_id=? ORDER BY occurred_at,id",(o["id"],))
             return o
+    def abandon_checkout(self,k):
+        """Close an unpaid checkout before allowing changes to its cart."""
+        with self.tx(True) as c:
+            lock=" FOR UPDATE" if self.url else ""
+            o=self.one(c,"SELECT * FROM orders WHERE tracking_token=?"+lock,(k,))
+            if not o or o["payment_status"]=="PAID":
+                raise RuleError("This order can no longer be edited.")
+            self.q(c,"INSERT INTO closed_checkouts VALUES (?) ON CONFLICT(order_id) DO NOTHING",(o["id"],))
+
     def simulate_payment(self,k,success):
         """TEST ONLY. Never treats a client flag as evidence of a real payment."""
         with self.tx(True) as c:
@@ -150,6 +172,8 @@ class Store:
             o=self.one(c,"SELECT * FROM orders WHERE tracking_token=?"+lock,(k,))
             if not o: raise RuleError("Invalid order.")
             if o["payment_status"]=="PAID": return
+            if self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)):
+                raise RuleError("This checkout was closed. Return to the table menu.")
             if not success:
                 self.q(c,"UPDATE orders SET payment_status='FAILED' WHERE id=?",(o["id"],))
                 return
