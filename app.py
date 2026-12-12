@@ -110,6 +110,15 @@ h1,h2,h3 {letter-spacing:-.025em}
 [data-testid="stDownloadButton"] button:hover {background:#1e3a8a!important}
 [class*="st-key-pdf_"] [data-testid="stDownloadButton"] button,[class*="st-key-customer_pdf_"] [data-testid="stDownloadButton"] button {background:#5b21b6!important;border-color:#5b21b6!important}
 [class*="st-key-pdf_"] [data-testid="stDownloadButton"] button:hover,[class*="st-key-customer_pdf_"] [data-testid="stDownloadButton"] button:hover {background:#4c1d95!important}
+
+.sd-stock-alert {display:flex;align-items:center;gap:14px;padding:16px;border-radius:12px;margin:8px 0;color:#fff;font-size:1rem;font-weight:700}
+.sd-stock-alert b {margin-left:auto;font-size:1.2rem;white-space:nowrap}
+.sd-stock-critical {background:#991b1b}
+.sd-stock-warning {background:#92400e}
+.sd-stock-dot {width:15px;height:15px;border-radius:50%;background:#fff;flex:none}
+.sd-stock-critical .sd-stock-dot {animation:sd-stock-pulse 1.5s ease-in-out infinite}
+@keyframes sd-stock-pulse {0%,100% {box-shadow:0 0 0 0 #ffffff99} 50% {box-shadow:0 0 0 7px #ffffff22}}
+@media(prefers-reduced-motion:reduce){.sd-stock-critical .sd-stock-dot{animation:none}}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -556,12 +565,20 @@ def overview():
         kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
-        st.dataframe(styled_tables([{"Order":o["id"][:8],"Table":o["label"],"Status":o["status"],"Amount":money(o["total_paise"])} for o in s["records"]]),hide_index=True,use_container_width=True)
+        activity=[{"Table":o["label"],"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":o["status"].title(),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
+        st.dataframe(styled_tables(activity),hide_index=True,use_container_width=True,column_config={"Ordered items":st.column_config.TextColumn("Ordered items",width="large")})
     stock=db.menu(rid)
-    low=[{"Dish":m["name"],"Stock":m["stock"]} for m in stock if m["stock"]<=5]
+    low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
     st.subheader("Low-stock alerts")
-    if low: st.dataframe(low,hide_index=True,use_container_width=True)
-    else: st.success("No low-stock alerts.")
+    for m in low:
+        empty=m["stock"]==0
+        tone="critical" if empty else "warning"
+        label="OUT OF STOCK" if empty else "LOW STOCK"
+        name=html.escape(str(m["name"]))
+        qty=int(m["stock"])
+        st.markdown(f'<div class="sd-stock-alert sd-stock-{tone}" role="status"><span class="sd-stock-dot" aria-hidden="true"></span><div><strong>{label}</strong><div>{name}</div></div><b>{qty} portions</b></div>',unsafe_allow_html=True)
+    if not low: st.success("No low-stock alerts.")
+
 
 @st.fragment(run_every="5s")
 def kitchen():
