@@ -698,10 +698,12 @@ def tables_ui():
             qr.add_data(url); qr.make(fit=True)
             buf=io.BytesIO(); qr.make_image(fill_color="black",back_color="white").save(buf,format="PNG")
             st.image(buf.getvalue(),width=320)
-            st.caption("Scan with your phone camera, or copy the customer link below.")
-            st.code(url,language=None)
-            st.download_button("Download QR PNG",buf.getvalue(),file_name=f'table-{t["id"][:8]}.png',mime="image/png",key="qr_"+t["id"])
-            st.link_button("Open customer menu",url)
+            st.markdown("**AIOLUTION SmartDine · Scan · Order · Enjoy**")
+            st.caption("Scan with your phone camera to open the customer menu.")
+            st.download_button("Download QR Code",buf.getvalue(),file_name=f'table-{t["id"][:8]}.png',mime="image/png",key="qr_"+t["id"],use_container_width=True)
+            st.link_button("Open Customer Menu",url,use_container_width=True,type="primary")
+            with st.expander("Show / Copy Menu Link"):
+                st.code(url,language=None)
 
 if st.query_params.get("table"):
     t=db.table(st.query_params["table"])
