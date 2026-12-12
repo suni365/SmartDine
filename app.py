@@ -103,7 +103,7 @@ def hero(title,subtitle,restaurant_id=None):
     tagline=html.escape(brand["tagline"] or subtitle)
     logo=brand["logo_b64"]
     logo_html=f'<img class="hero-logo" alt="Restaurant logo" src="data:image/jpeg;base64,{html.escape(logo,quote=True)}">' if logo else ""
-    st.markdown(f'<div class="hero">{logo_html}<h1 class="brand">AIOLUTION <span>SmartDine</span></h1><h2 class="hero-title">{html.escape(title)}</h2><p>{name} · {tagline}</p></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="hero">{logo_html}<h1 class="brand">{name}</h1><h2 class="hero-title">{html.escape(title)}</h2><p>AIOLUTION SmartDine · {tagline}</p></div>',unsafe_allow_html=True)
 
 def notice():
     st.caption("TEST MODE · Simulated Razorpay-style checkout. No real money is collected.")
@@ -115,23 +115,37 @@ def details(o):
         st.write(f'{i["qty"]} × {i["name"]} — {money(i["qty"]*i["unit_paise"])}')
     st.markdown(f'**Total: {money(o["total_paise"])}**')
 
-def reveal_checkout():
-    st.markdown('<span id="smartdine-payment-status" tabindex="-1" aria-label="Payment status"></span>',unsafe_allow_html=True)
-    if st.session_state.pop("reveal_checkout",False):
-        component_html("""<script>
-        requestAnimationFrame(() => {
-            const anchor = parent.document.getElementById("smartdine-payment-status");
-            if (anchor) {
-                anchor.focus({preventScroll: true});
-                anchor.scrollIntoView({block: "start"});
+def install_checkout_guard():
+    # Capture taps in the browser before the Streamlit round trip.
+    component_html("""
+    <script>
+    const doc = parent.document;
+    if (!doc.smartDineCheckoutGuard) {
+        doc.smartDineCheckoutGuard = true;
+        const locked = new WeakSet();
+        doc.addEventListener("click", (event) => {
+            const button = event.target.closest("button");
+            const group = button?.closest('[class*="st-key-checkout_tap_"]');
+            if (!group) return;
+            if (locked.has(group)) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                return;
             }
-        });
-        </script>""" + f"<!-- {ident()} -->",height=0)
+            locked.add(group);
+            queueMicrotask(() => {
+                for (const control of group.querySelectorAll("button")) {
+                    control.disabled = true;
+                }
+            });
+        }, true);
+    }
+    </script>
+    """,height=0)
 
 
 def queue_payment(k,action):
     st.session_state.setdefault("payment_action",(k,action))
-    st.session_state.reveal_checkout=True
 
 
 def track(k, *, inline=False):
@@ -140,7 +154,6 @@ def track(k, *, inline=False):
     except Exception as exc:
         fail(exc); st.button("Retry order"); return
 
-    @st.fragment(run_every="5s" if initial and initial["payment_status"]=="PAID" else None)
     def panel():
         o=initial if initial is None or initial["payment_status"]!="PAID" else db.order(k)
         if not o:
@@ -148,10 +161,10 @@ def track(k, *, inline=False):
             return
         action=st.session_state.get("payment_action")
         busy=bool(action and action[0]==k)
-        reveal_checkout()
         st.subheader(f'Order #{o["id"][:8].upper()} · {o["label"]}')
         st.caption("Simulated payment · No money collected through Razorpay")
         if o["payment_status"]!="PAID":
+            attempt=st.session_state.get("payment_attempt",0)
             error=st.session_state.pop("payment_error",None)
             if error and error[0]==k:
                 st.error(error[1])
@@ -167,10 +180,11 @@ def track(k, *, inline=False):
             if o.get("checkout_closed"):
                 st.info("This checkout was closed. Return to the table menu to order.")
             else:
-                st.button("Simulate payment success",key="pay_"+k,disabled=busy,use_container_width=True,type="primary",on_click=queue_payment,args=(k,"success"))
-                a,b=st.columns(2)
-                a.button("Simulate payment failure",key="fail_"+k,disabled=busy,use_container_width=True,on_click=queue_payment,args=(k,"failure"))
-                b.button("Cancel payment",key="cancel_"+k,disabled=busy,use_container_width=True,on_click=queue_payment,args=(k,"cancel"))
+                with st.container(key=f"checkout_tap_payment_{k}_{attempt}"):
+                    st.button("Simulate payment success",key=f"pay_{k}_{attempt}",disabled=busy,use_container_width=True,type="primary",on_click=queue_payment,args=(k,"success"))
+                    a,b=st.columns(2)
+                    a.button("Simulate payment failure",key=f"fail_{k}_{attempt}",disabled=busy,use_container_width=True,on_click=queue_payment,args=(k,"failure"))
+                    b.button("Cancel payment",key=f"cancel_{k}_{attempt}",disabled=busy,use_container_width=True,on_click=queue_payment,args=(k,"cancel"))
             if busy:
                 try:
                     db.simulate_payment(k,action[1]=="success")
@@ -181,7 +195,7 @@ def track(k, *, inline=False):
                     st.session_state.cancelled_payment=k if action[1]=="cancel" else None
                 finally:
                     st.session_state.pop("payment_action",None)
-                st.session_state.reveal_checkout=True
+                st.session_state.payment_attempt=attempt+1
                 st.rerun()
         else:
             st.success("Test payment confirmed · Sent to kitchen")
@@ -202,12 +216,18 @@ def track(k, *, inline=False):
                 details(o)
                 st.caption("Test reference: "+o["payment_ref"])
                 st.download_button("Download PDF test receipt",receipt_pdf(o,(db.branding(o["restaurant_id"]) or {"name":"Smart Dine"})["name"]),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="customer_pdf_"+o["id"])
-            st.caption("Status refreshes every 5 seconds while this page is open.")
+            if not inline:
+                st.caption("Status refreshes every 5 seconds while this page is open.")
             st.caption("Bookmark this page or use the private tracking link below. Do not share it publicly.")
             st.link_button("Private order tracking link",base+"?"+urlencode({"order":k}))
         if not inline and st.query_params.get("table"):
             st.link_button("Return to table menu",base+"?"+urlencode({"table":st.query_params["table"]}))
-    panel()
+    if inline:
+        # The checkout dialog is already a fragment. Live tracking remains
+        # available on the private tracking page after payment.
+        panel()
+    else:
+        st.fragment(panel,run_every="5s" if initial and initial["payment_status"]=="PAID" else None)()
 
 # Illustrative demo food photos; the restaurant should replace these with its own
 # actual plating photos before a live customer launch.
@@ -247,6 +267,7 @@ def set_quantity(item_id, key):
 def customer(t):
     hero("Discover your next favourite.", "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
+    install_checkout_guard()
     st.markdown(f'<div class="table-badge">📍 {html.escape(t["label"])}</div>',unsafe_allow_html=True)
     st.caption("Please confirm this is your table before placing an order.")
     tkn=t["token"]
@@ -318,25 +339,29 @@ def customer(t):
                 st.session_state[key]=cart.get(m["id"],0)
                 st.number_input("Quantity · "+m["name"],min_value=0,max_value=min(max(m["stock"],cart.get(m["id"],0)),100),step=1,key=key,disabled=locked,on_change=set_quantity,args=(m["id"],key))
     if current:
-        track(selected,inline=True)
-        if pending and (not active or active==selected) and st.button("Edit cart",disabled=bool(st.session_state.get("payment_action"))):
-            try:
-                db.abandon_checkout(selected)
-            except Exception as exc:
-                fail(exc)
-            else:
-                if selected!=active and not active:
-                    st.session_state.cart={i["item_id"]:i["qty"] for i in current["items"]}
-                st.session_state.pop("active_checkout",None)
-                st.session_state.checkout_request=ident()
+        @st.dialog("Your order and test payment",dismissible=False)
+        def payment_dialog():
+            track(selected,inline=True)
+            if pending and (not active or active==selected) and st.button("Edit cart",disabled=bool(st.session_state.get("payment_action"))):
+                try:
+                    db.abandon_checkout(selected)
+                except Exception as exc:
+                    fail(exc)
+                else:
+                    if selected!=active and not active:
+                        st.session_state.cart={i["item_id"]:i["qty"] for i in current["items"]}
+                    st.session_state.pop("active_checkout",None)
+                    st.session_state.checkout_request=ident()
+                    st.query_params.pop("order",None)
+                    st.rerun()
+            if not pending and st.button("Start another order"):
+                if active==selected:
+                    st.session_state.pop("active_checkout",None)
+                    st.session_state.checkout_request=ident()
                 st.query_params.pop("order",None)
                 st.rerun()
-        if not pending and st.button("Start another order"):
-            if active==selected:
-                st.session_state.pop("active_checkout",None)
-                st.session_state.checkout_request=ident()
-            st.query_params.pop("order",None)
-            st.rerun()
+
+        payment_dialog()
         return
 
     st.subheader("🛒 Your order")
@@ -346,16 +371,21 @@ def customer(t):
         m=lookup[k]; total+=q*m["price_paise"]
         st.write(f'{q} × {m["name"]} · {money(q*m["price_paise"])}')
     st.metric("Total",money(total))
-    reveal_checkout()
-    checkout_error=st.session_state.pop("checkout_error",None)
-    if checkout_error:
-        st.error(checkout_error)
-    st.button("Retry checkout" if checkout_snapshot and not queued else "Continue to test payment",
-              type="primary",key="continue_"+st.session_state.checkout_request,
-              disabled=not cart or queued,use_container_width=True,
-              on_click=lambda: st.session_state.update(checkout_queued=True,reveal_checkout=True))
+    attempt=st.session_state.get("checkout_attempt",0)
+    with st.container(key=f"checkout_tap_continue_{attempt}"):
+        checkout_error=st.session_state.pop("checkout_error",None)
+        if checkout_error:
+            st.error(checkout_error)
+        st.button("Retry checkout" if checkout_snapshot and not queued else "Continue to test payment",
+                  type="primary",key=f"continue_{st.session_state.checkout_request}_{attempt}",
+                  disabled=not cart or queued,use_container_width=True,
+                  on_click=lambda: st.session_state.update(checkout_queued=True))
     if queued:
-        st.info("Preparing your test payment…")
+        @st.dialog("Your order and test payment",dismissible=False)
+        def preparation_dialog():
+            st.metric("Total",money(total))
+            st.info("Preparing your test payment…")
+        preparation_dialog()
         snapshot=st.session_state.setdefault("checkout_snapshot",(dict(cart),int(st.session_state.party)))
         try:
             o=db.checkout(tkn,snapshot[0],st.session_state.visit,snapshot[1],st.session_state.checkout_request)
@@ -372,7 +402,7 @@ def customer(t):
             st.query_params["order"]=o["tracking_token"]
         finally:
             st.session_state.pop("checkout_queued",None)
-        st.session_state.reveal_checkout=True
+        st.session_state.checkout_attempt=attempt+1
         st.rerun()
     if st.session_state.orders:
         st.subheader("Your previous orders in this session")
@@ -577,7 +607,7 @@ if st.query_params.get("table"):
     else: st.error("Invalid table QR.");st.stop()
 elif st.query_params.get("order"):
     o=db.order(st.query_params["order"])
-    hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();track(st.query_params["order"])
+    hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
     {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui}[page]()
