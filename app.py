@@ -57,6 +57,29 @@ h1,h2,h3 {letter-spacing:-.025em}
 .ready-alert strong,.ready-alert small {color:#14532d}
 .stButton button[kind="primary"],[data-testid="stFormSubmitButton"] button[kind="primary"] {background:#c2410c;border-color:#c2410c;color:#fff}
 .stButton button[kind="primary"]:hover,[data-testid="stFormSubmitButton"] button[kind="primary"]:hover {background:#9a3412;border-color:#9a3412;color:#fff}
+
+/* Premium dashboard: explicitly paired foreground/background colors. */
+.stApp {background:var(--background-color);color:var(--text-color)}
+[data-testid="stSidebar"] {background:linear-gradient(165deg,#14233e,#203957);color:#f8fafc}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+[data-testid="stSidebar"] label,[data-testid="stSidebar"] label p,
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {color:#f8fafc}
+[data-testid="stSidebar"] button {background:#284564;color:#ffffff;border-color:#7892ad}
+.hero {background:linear-gradient(115deg,#172554,#075e54 85%);border:0;box-shadow:0 8px 24px #17255425}
+.hero .brand {color:#fde68a}
+[data-testid="stVerticalBlockBorderWrapper"] {border:1px solid #64748b40;background:var(--secondary-background-color);box-shadow:0 3px 12px #1e293b09}
+.sd-kpi {box-sizing:border-box;min-height:112px;padding:17px 19px;border-radius:16px;color:#ffffff;box-shadow:0 6px 16px #17255420;margin:4px 0 12px;overflow-wrap:anywhere}
+.sd-kpi-label {font-size:.87rem;font-weight:650;color:#ffffff;line-height:1.4}
+.sd-kpi-value {font-size:clamp(1.35rem,3vw,2rem);font-weight:800;line-height:1.25;margin-top:8px;color:#ffffff}
+.sd-teal {background:linear-gradient(135deg,#075e54,#087f70)}
+.sd-blue {background:linear-gradient(135deg,#1e3a8a,#2455b5)}
+.sd-purple {background:linear-gradient(135deg,#4c1d95,#7042b5)}
+.sd-amber {background:linear-gradient(135deg,#92400e,#b45309)}
+.sd-green {background:linear-gradient(135deg,#14532d,#15803d)}
+.sd-navy {background:linear-gradient(135deg,#172554,#334e75)}
+@media(max-width:600px){.sd-kpi{min-height:94px;padding:12px 14px}.sd-kpi-value{font-size:1.4rem}}
+/* Keep the optional native dark appearance readable. */
+@media(prefers-color-scheme:dark){.stApp{background:var(--background-color);color:var(--text-color)}[data-testid="stVerticalBlockBorderWrapper"]{background:var(--secondary-background-color);border-color:#64748b66}}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -116,6 +139,9 @@ except Exception as exc:
     st.stop()
 
 def money(n): return f"₹{n/100:,.2f}"
+def kpi(target,label,value,tone="teal"):
+    target.markdown(f'<div class="sd-kpi sd-{tone}"><div class="sd-kpi-label">{html.escape(str(label))}</div><div class="sd-kpi-value">{html.escape(str(value))}</div></div>',unsafe_allow_html=True)
+
 def hero(title,subtitle,restaurant_id=None):
     brand=db.branding(restaurant_id or rid) or {"name":rname,"tagline":"","logo_b64":""}
     name=html.escape(brand["name"])
@@ -330,8 +356,8 @@ def customer(t):
         st.session_state.pop("qty_"+tkn+"_"+k,None)
     if unavailable: st.warning("Availability changed. Please review your updated cart.")
     top=st.columns(2)
-    top[0].metric("Items in your cart",sum(cart.values()))
-    top[1].metric("Current total",money(current["total_paise"] if current else sum(q*lookup[k]["price_paise"] for k,q in cart.items() if k in lookup)))
+    kpi(top[0],"Items in your cart",sum(cart.values()),"blue")
+    kpi(top[1],"Current total",money(current["total_paise"] if current else sum(q*lookup[k]["price_paise"] for k,q in cart.items() if k in lookup)),"teal")
     st.number_input("Guests in your party",1,30,key="party",disabled=locked)
     filter_a,filter_b=st.columns([2,1])
     search=filter_a.text_input("Search dishes",placeholder="Try biryani or brownie",key="search_"+tkn).strip().lower()
@@ -389,7 +415,7 @@ def customer(t):
     for k,q in cart.items():
         m=lookup[k]; total+=q*m["price_paise"]
         st.write(f'{q} × {m["name"]} · {money(q*m["price_paise"])}')
-    st.metric("Total",money(total))
+    kpi(st,"Total",money(total),"teal")
     attempt=st.session_state.get("checkout_attempt",0)
     with st.container(key=f"checkout_tap_continue_{attempt}"):
         checkout_error=st.session_state.pop("checkout_error",None)
@@ -402,7 +428,7 @@ def customer(t):
     if queued:
         @st.dialog("Your order and test payment",dismissible=False)
         def preparation_dialog():
-            st.metric("Total",money(total))
+            kpi(st,"Total",money(total),"teal")
             st.info("Preparing your test payment…")
         preparation_dialog()
         snapshot=st.session_state.setdefault("checkout_snapshot",(dict(cart),int(st.session_state.party)))
@@ -467,25 +493,25 @@ def overview():
     d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
     s=db.stats(rid,d)
     cols=st.columns(2)
-    cols[0].metric("Test revenue",money(s["revenue"]))
-    cols[1].metric("Paid orders",s["orders"])
+    kpi(cols[0],"Test revenue",money(s["revenue"]),"teal")
+    kpi(cols[1],"Paid orders",s["orders"],"blue")
     cols=st.columns(2)
-    cols[0].metric("Guests (estimated)",s["customers"])
-    cols[1].metric("Items ordered",s["items"])
+    kpi(cols[0],"Guests (estimated)",s["customers"],"purple")
+    kpi(cols[1],"Items ordered",s["items"],"amber")
     st.caption(f'{s["visits"]} paid dining visits · Counts guests once per browser visit per day · refreshed every 5 seconds')
     if s["dishes"]:
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
         st.subheader("Popular dishes")
-        st.bar_chart(data,x="Dish",y="Quantity")
+        st.bar_chart(data,x="Dish",y="Quantity",color="#087F70")
         st.dataframe(data,hide_index=True,use_container_width=True)
     else: st.info("No paid test orders for this date yet.")
     st.subheader("Seven-day sales trend")
     trend=db.revenue_trend(rid,d,7)
-    st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)")
+    st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)",color="#2455B5")
     if s["orders"]:
         c=st.columns(2)
-        c[0].metric("Average test order",money(round(s["revenue"]/s["orders"])))
-        c[1].metric("Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—")
+        kpi(c[0],"Average test order",money(round(s["revenue"]/s["orders"])),"navy")
+        kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
         st.dataframe([{"Order":o["id"][:8],"Table":o["label"],"Status":o["status"],"Amount":money(o["total_paise"])} for o in s["records"]],hide_index=True,use_container_width=True)
@@ -512,7 +538,7 @@ def kitchen():
         st.audio(chime(),format="audio/wav",autoplay=True)
         st.caption("If your browser blocks automatic sound, press Play. Keep this tab open.")
     c=st.columns(3)
-    for col,status in zip(c,STAGES[:3]): col.metric(status.title(),sum(o["status"]==status for o in orders))
+    for col,status,tone in zip(c,STAGES[:3],("blue","amber","green")): kpi(col,status.title(),sum(o["status"]==status for o in orders),tone)
     if not orders: st.info("No active paid orders. New orders will appear automatically.")
     for o in sorted(orders,key=lambda x:x["created_at"]):
         with st.container(border=True):
@@ -529,7 +555,7 @@ def billing():
     st.subheader("Billing & payment records")
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
     orders=db.paid_orders(rid,day)
-    st.metric("Total simulated collections",money(sum(o["total_paise"] for o in orders)))
+    kpi(st,"Total simulated collections",money(sum(o["total_paise"] for o in orders)),"teal")
     if not orders: st.info("No paid test receipts yet.")
     else:
         st.markdown("### Table-wise daily collections")
