@@ -38,6 +38,25 @@ h1,h2,h3 {letter-spacing:-.025em}
 .table-badge {display:inline-block;border:1px solid #317a70;border-radius:999px;background:#123a39;color:#b8fff1;padding:8px 14px;font-weight:700;margin:4px 0 10px}
 .hero-logo {width:64px;height:64px;object-fit:contain;border-radius:12px;background:#f4f9f8;float:right;margin-left:12px}
 @media(max-width:600px){.block-container{padding:1rem}.hero{padding:16px}.hero .brand{font-size:clamp(1.65rem,7vw,2.2rem)}.hero .hero-title{font-size:1.2rem}.hero-logo{width:48px;height:48px}.dish-photo,.dish-placeholder{height:168px}}
+
+/* Theme-aware surfaces follow Streamlit's selected light/dark appearance. */
+[data-testid="stMetric"] {background:var(--secondary-background-color);border:1px solid #087f7040;border-top:3px solid #087f70;box-shadow:0 3px 12px #0f766e0c}
+[data-testid="stMetric"]:nth-child(2) {border-top-color:#ea580c}
+[data-testid="stMetricLabel"],[data-testid="stMetricValue"] {color:var(--text-color)}
+[data-testid="stHorizontalBlock"] > div:nth-child(2) [data-testid="stMetric"] {border-top-color:#ea580c}
+[data-testid="stHorizontalBlock"] > div:nth-child(3) [data-testid="stMetric"] {border-top-color:#2563eb}
+[data-testid="stHorizontalBlock"] > div:nth-child(4) [data-testid="stMetric"] {border-top-color:#d97706}
+.hero {background:linear-gradient(115deg,#075e54,#087f70);border:1px solid #087f70;box-shadow:0 5px 18px #087f7020}
+.hero .brand {color:#fff3c4}
+.hero .hero-title,.hero .brand span {color:#ffffff}
+.hero p {color:#e0f7f3}
+.dish-photo,.dish-placeholder {background:var(--secondary-background-color)}
+[data-testid="stVerticalBlockBorderWrapper"] {border-color:#64748b40}
+.table-badge {background:#e0f2ed;color:#075e54;border-color:#99d5c7}
+.ready-alert {background:#dcfce7;border-color:#22a06b;color:#14532d}
+.ready-alert strong,.ready-alert small {color:#14532d}
+.stButton button[kind="primary"],[data-testid="stFormSubmitButton"] button[kind="primary"] {background:#c2410c;border-color:#c2410c;color:#fff}
+.stButton button[kind="primary"]:hover,[data-testid="stFormSubmitButton"] button[kind="primary"]:hover {background:#9a3412;border-color:#9a3412;color:#fff}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
