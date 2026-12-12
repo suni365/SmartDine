@@ -97,6 +97,19 @@ h1,h2,h3 {letter-spacing:-.025em}
 [class*="st-key-billing_order_"] [data-testid="stExpander"] summary {background:#9a3412;color:#fff;border-radius:8px;font-weight:800}
 [class*="st-key-billing_order_"] [data-testid="stExpander"] summary p,
 [class*="st-key-billing_order_"] [data-testid="stExpander"] summary svg {color:#fff!important;font-weight:800}
+
+/* Readability: explicit contrast for receipts and download actions. */
+[data-testid="stMarkdownContainer"] p,[data-testid="stWidgetLabel"] p {font-size:1rem;line-height:1.55}
+[data-testid="stCaptionContainer"] p {font-size:.9rem;line-height:1.45}
+.table-badge,.sd-status,.sd-order-head {font-size:1.05rem;font-weight:800}
+.sd-receipt-row {font-size:1rem;line-height:1.5;font-weight:700;color:#172554;background:#eff6ff}
+.sd-receipt-total {font-size:1.375rem;line-height:1.4;font-weight:800}
+[data-testid="stExpander"] summary p {font-size:1rem;font-weight:700}
+[data-testid="stDownloadButton"] button {background:#1e40af!important;color:#fff!important;border:1px solid #1e40af!important;border-radius:9px;min-height:44px;padding:10px 16px;font-weight:750}
+[data-testid="stDownloadButton"] button p {color:#fff!important;font-size:1rem;font-weight:750}
+[data-testid="stDownloadButton"] button:hover {background:#1e3a8a!important}
+[class*="st-key-pdf_"] [data-testid="stDownloadButton"] button,[class*="st-key-customer_pdf_"] [data-testid="stDownloadButton"] button {background:#5b21b6!important;border-color:#5b21b6!important}
+[class*="st-key-pdf_"] [data-testid="stDownloadButton"] button:hover,[class*="st-key-customer_pdf_"] [data-testid="stDownloadButton"] button:hover {background:#4c1d95!important}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -659,7 +672,12 @@ def inventory():
                 except Exception as e: fail(e)
     else:
         st.info("Add a dish above to begin managing stock.")
-    st.dataframe([{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items],hide_index=True,use_container_width=True)
+    inventory_rows=[{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items]
+    inventory_frame=pd.DataFrame(inventory_rows)
+    if not inventory_frame.empty:
+        st.dataframe(inventory_frame.style.set_properties(**{"color":"#172554","background-color":"#ffffff","font-weight":"bold"}),hide_index=True,use_container_width=True,row_height=40)
+    else:
+        st.info("No dishes yet.")
 
 def branding_ui():
     st.subheader("Restaurant branding")
