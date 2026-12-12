@@ -119,6 +119,13 @@ h1,h2,h3 {letter-spacing:-.025em}
 .sd-stock-critical .sd-stock-dot {animation:sd-stock-pulse 1.5s ease-in-out infinite}
 @keyframes sd-stock-pulse {0%,100% {box-shadow:0 0 0 0 #ffffff99} 50% {box-shadow:0 0 0 7px #ffffff22}}
 @media(prefers-reduced-motion:reduce){.sd-stock-critical .sd-stock-dot{animation:none}}
+
+.sd-report-scroll {overflow-x:auto;max-width:100%;border-radius:10px;margin:10px 0 18px}
+.sd-report {width:100%;border-collapse:collapse;font-size:16px;line-height:1.5}
+.sd-report th {background:#172554!important;color:#fff!important;font-size:18px;font-weight:800!important;text-align:left;padding:12px 14px;white-space:nowrap}
+.sd-report td {background:#fff;color:#172554!important;font-size:16px;font-weight:700!important;padding:11px 14px;border-bottom:1px solid #cbd5e1;vertical-align:top}
+.sd-report tr:nth-child(even) td {background:#e8eff8}
+.sd-report td.sd-table-name {background:#9a3412!important;color:#fff!important;white-space:nowrap}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -201,6 +208,21 @@ def status_badge(status):
     labels={"NEW":"New order","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
     tone=status.lower() if status in labels else "served"
     st.markdown(f'<div class="sd-status sd-status-{tone}">{html.escape(labels.get(status,str(status)))}</div>',unsafe_allow_html=True)
+
+def report_table(data):
+    frame=pd.DataFrame(data)
+    if frame.empty:
+        st.info("No records to display.")
+        return
+    headers="".join(f'<th scope="col">{html.escape(str(c))}</th>' for c in frame.columns)
+    rows=[]
+    for values in frame.itertuples(index=False,name=None):
+        cells=[]
+        for col,value in zip(frame.columns,values):
+            cls=' class="sd-table-name"' if col=="Table" else ""
+            cells.append(f'<td{cls}>{html.escape(str(value))}</td>')
+        rows.append("<tr>"+"".join(cells)+"</tr>")
+    st.markdown('<div class="sd-report-scroll"><table class="sd-report"><thead><tr>'+headers+'</tr></thead><tbody>'+"".join(rows)+'</tbody></table></div>',unsafe_allow_html=True)
 
 def styled_tables(data):
     frame=pd.DataFrame(data)
@@ -554,7 +576,7 @@ def overview():
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
         st.subheader("Popular dishes")
         st.bar_chart(data,x="Dish",y="Quantity",color="#087F70")
-        st.dataframe(data,hide_index=True,use_container_width=True)
+        report_table(data)
     else: st.info("No paid test orders for this date yet.")
     st.subheader("Seven-day sales trend")
     trend=db.revenue_trend(rid,d,7)
@@ -566,7 +588,7 @@ def overview():
     st.subheader("Order activity")
     if s["records"]:
         activity=[{"Table":o["label"],"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":o["status"].title(),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
-        st.dataframe(styled_tables(activity),hide_index=True,use_container_width=True,column_config={"Ordered items":st.column_config.TextColumn("Ordered items",width="large")})
+        report_table(activity)
     stock=db.menu(rid)
     low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
     st.subheader("Low-stock alerts")
@@ -623,7 +645,7 @@ def billing():
         st.markdown("### Table-wise daily collections")
         totals=db.table_totals(rid,day)
         table_data=pd.DataFrame([{"Table":x["table"],"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
-        st.dataframe(styled_tables(table_data),hide_index=True,use_container_width=True)
+        report_table(table_data)
         st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
         st.markdown("### Individual order receipts")
     restaurant_name=(db.branding(rid) or {"name":rname})["name"]
@@ -692,7 +714,7 @@ def inventory():
     inventory_rows=[{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items]
     inventory_frame=pd.DataFrame(inventory_rows)
     if not inventory_frame.empty:
-        st.dataframe(inventory_frame.style.set_properties(**{"color":"#172554","background-color":"#ffffff","font-weight":"bold"}),hide_index=True,use_container_width=True,row_height=40)
+        report_table(inventory_frame)
     else:
         st.info("No dishes yet.")
 
