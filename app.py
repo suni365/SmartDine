@@ -557,6 +557,27 @@ def inventory():
                 st.session_state["inventory_saved"]=True
                 st.rerun()
             except Exception as e: fail(e)
+    st.markdown("### Quick stock editor")
+    st.caption("Set the exact available quantity for an existing dish. This does not change its price, description or photo.")
+    if st.session_state.pop("stock_saved",False): st.success("Stock quantity updated successfully.")
+    if items:
+        stock_choices={i["id"]:i for i in items}
+        item_id=st.selectbox("Dish to update",list(stock_choices),format_func=lambda k:stock_choices[k]["name"]+" · "+str(stock_choices[k]["stock"])+" in stock",key="stock_edit_item")
+        selected=stock_choices[item_id]
+        with st.form("stock_edit_form_"+item_id):
+            st.info(f'Current available stock: {selected["stock"]} portions')
+            new_stock=st.number_input("New stock count (total portions available)",min_value=0,max_value=100000,value=int(selected["stock"]),step=1,key="stock_new_"+item_id)
+            save_stock=st.form_submit_button("💾 Save stock count",type="primary")
+            if save_stock:
+                try:
+                    db.set_stock(rid,item_id,int(new_stock),expected_stock=int(selected["stock"]))
+                    st.session_state["stock_saved"]=True
+                    st.rerun()
+                except RuleError as e:
+                    st.warning(str(e))
+                except Exception as e: fail(e)
+    else:
+        st.info("Add a dish above to begin managing stock.")
     st.dataframe([{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items],hide_index=True,use_container_width=True)
 
 def branding_ui():
