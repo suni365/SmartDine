@@ -43,3 +43,28 @@ CREATE TABLE IF NOT EXISTS restaurant_branding (
 CREATE TABLE IF NOT EXISTS closed_checkouts (
  order_id TEXT PRIMARY KEY REFERENCES orders(id)
 );
+
+-- Additive service features. Existing order and table primary keys remain unchanged.
+CREATE TABLE IF NOT EXISTS takeaway_points (
+ restaurant_id TEXT PRIMARY KEY REFERENCES restaurants(id),
+ table_id TEXT NOT NULL UNIQUE REFERENCES dining_tables(id)
+);
+CREATE TABLE IF NOT EXISTS takeaway_order_tokens (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ collection_token TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS order_item_instructions (
+ order_id TEXT NOT NULL, item_id TEXT NOT NULL,
+ portion INTEGER NOT NULL CHECK(portion > 0),
+ instruction TEXT NOT NULL CHECK(length(instruction) BETWEEN 1 AND 160),
+ PRIMARY KEY(order_id,item_id,portion),
+ FOREIGN KEY(order_id,item_id) REFERENCES order_items(order_id,item_id)
+);
+CREATE TABLE IF NOT EXISTS service_requests (
+ id TEXT PRIMARY KEY, table_id TEXT NOT NULL REFERENCES dining_tables(id),
+ reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('PENDING','ACKNOWLEDGED','RESOLVED')),
+ created_at TEXT NOT NULL, acknowledged_at TEXT, resolved_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS service_one_open_per_table
+ ON service_requests(table_id) WHERE status IN ('PENDING','ACKNOWLEDGED');
+CREATE INDEX IF NOT EXISTS service_by_table ON service_requests(table_id,created_at);

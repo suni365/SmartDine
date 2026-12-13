@@ -8,6 +8,8 @@ from pathlib import Path
 from uuid import uuid4
 
 STAGES = ("NEW", "PREPARING", "READY", "SERVED")
+SERVICE_REASONS = ("Need drinking water", "Need cutlery", "Need to speak to staff", "Other assistance")
+MAX_INSTRUCTION = 160
 def ident():
     return uuid4().hex
 def token():
@@ -76,10 +78,61 @@ class Store:
                     self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,1)",(ident(),restaurant_id,name,cat,desc,price,stock))
     def table(self, t):
         with self.tx() as c:
-            return self.one(c,"SELECT t.*,r.name AS restaurant_name FROM dining_tables t JOIN restaurants r ON r.id=t.restaurant_id WHERE t.token=?",(t,))
+            return self.one(c,"SELECT t.*,r.name AS restaurant_name, CASE WHEN p.table_id IS NULL THEN 'DINE_IN' ELSE 'TAKEAWAY' END AS order_type FROM dining_tables t JOIN restaurants r ON r.id=t.restaurant_id LEFT JOIN takeaway_points p ON p.table_id=t.id WHERE t.token=?",(t,))
     def tables(self,r):
         with self.tx() as c:
-            return self.rows(c,"SELECT * FROM dining_tables WHERE restaurant_id=? ORDER BY label",(r,))
+            return self.rows(c,"SELECT t.* FROM dining_tables t LEFT JOIN takeaway_points p ON p.table_id=t.id WHERE t.restaurant_id=? AND p.table_id IS NULL ORDER BY t.label",(r,))
+    def takeaway_point(self,r):
+        """Provision one persistent, restaurant-specific QR without consuming a real table."""
+        with self.tx(True) as c:
+            lock=" FOR UPDATE" if self.url else ""
+            if not self.one(c,"SELECT id FROM restaurants WHERE id=?"+lock,(r,)):
+                raise RuleError("Restaurant not found.")
+            existing=self.one(c,"SELECT t.* FROM takeaway_points p JOIN dining_tables t ON t.id=p.table_id WHERE p.restaurant_id=?",(r,))
+            if existing: return existing
+            tid=ident()
+            # Avoid collisions with a real table whose owner already chose this name.
+            label="Takeaway"
+            n=2
+            while self.one(c,"SELECT id FROM dining_tables WHERE restaurant_id=? AND label=?",(r,label)):
+                label=f"Takeaway counter {n}"
+                n+=1
+            self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(tid,r,label,token()))
+            self.q(c,"INSERT INTO takeaway_points VALUES (?,?)",(r,tid))
+            return self.one(c,"SELECT * FROM dining_tables WHERE id=?",(tid,))
+
+    def service_request(self,table_token,reason):
+        if reason not in SERVICE_REASONS: raise RuleError("Choose a valid assistance reason.")
+        with self.tx(True) as c:
+            lock=" FOR UPDATE" if self.url else ""
+            t=self.one(c,"SELECT id FROM dining_tables WHERE token=?"+lock,(table_token,))
+            if not t or self.one(c,"SELECT table_id FROM takeaway_points WHERE table_id=?",(t["id"],)):
+                raise RuleError("The service bell is available for dine-in tables only.")
+            active=self.one(c,"SELECT * FROM service_requests WHERE table_id=? AND status<>'RESOLVED'",(t["id"],))
+            if active: return active
+            request_id=ident()
+            self.q(c,"INSERT INTO service_requests(id,table_id,reason,status,created_at) VALUES (?,?,?,'PENDING',?)",(request_id,t["id"],reason,now()))
+            return self.one(c,"SELECT * FROM service_requests WHERE id=?",(request_id,))
+
+    def service_status(self,table_token,request_id=None):
+        with self.tx() as c:
+            return self.one(c,"SELECT s.* FROM service_requests s JOIN dining_tables t ON t.id=s.table_id WHERE t.token=? AND "+
+                ("(s.status<>'RESOLVED' OR s.id=?)" if request_id else "s.status<>'RESOLVED'")+
+                " ORDER BY CASE WHEN s.status='RESOLVED' THEN 1 ELSE 0 END, s.created_at DESC LIMIT 1",
+                (table_token,request_id) if request_id else (table_token,))
+
+    def service_queue(self,r):
+        with self.tx() as c:
+            return self.rows(c,"SELECT s.*, t.label FROM service_requests s JOIN dining_tables t ON t.id=s.table_id WHERE t.restaurant_id=? AND s.status<>'RESOLVED' ORDER BY s.created_at,s.id",(r,))
+
+    def advance_service(self,r,request_id,expected):
+        stages={"PENDING":("ACKNOWLEDGED","acknowledged_at"),"ACKNOWLEDGED":("RESOLVED","resolved_at")}
+        if expected not in stages: raise RuleError("Invalid assistance status.")
+        status,field=stages[expected]
+        with self.tx(True) as c:
+            n=self.q(c,f"UPDATE service_requests SET status=?,{field}=? WHERE id=? AND status=? AND table_id IN (SELECT id FROM dining_tables WHERE restaurant_id=?)",(status,now(),request_id,expected,r)).rowcount
+            if n!=1: raise RuleError("This request has already been updated or is unavailable.")
+
     def add_table(self,r,label):
         with self.tx(True) as c:
             self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(ident(),r,label.strip(),token()))
@@ -137,17 +190,34 @@ class Store:
             previous=self.one(c,"SELECT logo_b64 FROM restaurant_branding WHERE restaurant_id=?",(r,))
             logo=logo_b64 if logo_b64 is not None else (previous or {}).get("logo_b64","")
             self.q(c,"INSERT INTO restaurant_branding VALUES (?,?,?) ON CONFLICT(restaurant_id) DO UPDATE SET tagline=excluded.tagline,logo_b64=excluded.logo_b64",(r,tagline,logo))
-    def checkout(self, table_token, cart, visit_id, party, request_id):
+    def checkout(self, table_token, cart, visit_id, party, request_id, instructions=None):
         if not cart or not 1<=party<=30 or any(type(q)!=int or q<1 or q>100 for q in cart.values()):
             raise RuleError("Choose valid quantities and party size.")
+        instructions={} if instructions is None else instructions
+        if not isinstance(instructions,dict) or set(instructions)-set(cart):
+            raise RuleError("Cooking instructions must belong to items in this cart.")
+        notes=[]
+        for item_id,values in sorted(instructions.items()):
+            if not isinstance(values,(list,tuple)) or len(values)!=cart[item_id]:
+                raise RuleError("Enter one instruction per portion.")
+            for portion,value in enumerate(values,1):
+                if not isinstance(value,str) or len(value)>MAX_INSTRUCTION or any(ord(ch)<32 for ch in value):
+                    raise RuleError("Each cooking instruction must be plain text, up to 160 characters.")
+                if value.strip(): notes.append((item_id,portion,value.strip()))
         with self.tx(True) as c:
             t=self.one(c,"SELECT * FROM dining_tables WHERE token=?",(table_token,))
             if not t: raise RuleError("Invalid table QR.")
             r=t["restaurant_id"]
+            takeaway=bool(self.one(c,"SELECT table_id FROM takeaway_points WHERE table_id=?",(t["id"],)))
+            if takeaway and party!=1:
+                raise RuleError("Takeaway orders use one collection token per checkout.")
             def existing():
                 prev=self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
                 if prev:
                     saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
+                    saved_notes=self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=? ORDER BY item_id,portion",(request_id,))
+                    if [(i["item_id"],i["portion"],i["instruction"]) for i in saved_notes]!=notes:
+                        raise RuleError("This checkout belongs to a different order.")
                     if (prev["restaurant_id"],prev["table_id"],prev["visit_id"],prev["party_size"]) != (r,t["id"],visit_id,party) or {i["item_id"]:i["qty"] for i in saved} != cart:
                         raise RuleError("This checkout belongs to a different order.")
                 return prev
@@ -169,13 +239,40 @@ class Store:
             if not inserted: return existing()
             for i in items:
                 self.q(c,"INSERT INTO order_items VALUES (?,?,?,?,?)",(request_id,*i))
+            for note in notes:
+                self.q(c,"INSERT INTO order_item_instructions VALUES (?,?,?,?)",(request_id,*note))
+            if takeaway:
+                # Random human-readable codes are enforced unique by the database.
+                for _ in range(10):
+                    if self.q(c,"INSERT INTO takeaway_order_tokens VALUES (?,?) ON CONFLICT(collection_token) DO NOTHING",(request_id,"TA-"+secrets.token_hex(4).upper())).rowcount:
+                        break
+                else:
+                    raise RuleError("Could not reserve a collection token. Please retry checkout.")
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
+
+    def _order_items(self,c,oid):
+        items=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(oid,))
+        notes=self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=? ORDER BY portion",(oid,))
+        by_item={}
+        for note in notes:
+            by_item.setdefault(note["item_id"],{})[note["portion"]]=note["instruction"]
+        for item in items:
+            item["instructions"]=[by_item.get(item["item_id"],{}).get(n,"") for n in range(1,item["qty"]+1)]
+        return items
+
+    def _order_label(self,o):
+        o["order_type"]="TAKEAWAY" if o.get("collection_token") else "DINE_IN"
+        if o["order_type"]=="TAKEAWAY":
+            o["label"]="Takeaway · "+o["collection_token"]
+        return o
+
     def order(self,k):
         with self.tx() as c:
-            o=self.one(c,"SELECT o.*,t.label FROM orders o JOIN dining_tables t ON o.table_id=t.id WHERE o.tracking_token=?",(k,))
+            o=self.one(c,"SELECT o.*,t.label,t.token AS table_token, p.collection_token FROM orders o JOIN dining_tables t ON o.table_id=t.id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.tracking_token=?",(k,))
             if o:
                 o["checkout_closed"]=bool(self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)))
-                o["items"]=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(o["id"],))
+                self._order_label(o)
+                o["items"]=self._order_items(c,o["id"])
                 o["events"]=self.rows(c,"SELECT * FROM order_events WHERE order_id=? ORDER BY occurred_at,id",(o["id"],))
             return o
     def abandon_checkout(self,k):
@@ -210,13 +307,14 @@ class Store:
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),o["id"],"NEW",ts))
     def paid_orders(self,r,day=None,active=False):
         with self.tx() as c:
-            sql="SELECT o.*,t.label FROM orders o JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND o.payment_status='PAID'"
+            sql="SELECT o.*,t.label, p.collection_token FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.restaurant_id=? AND o.payment_status='PAID'"
             params=[r]
             if day: sql+=" AND business_date=?";params.append(day)
             if active: sql+=" AND status<>'SERVED'"
             orders=self.rows(c,sql+" ORDER BY created_at DESC",params)
             for o in orders:
-                o["items"]=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(o["id"],))
+                self._order_label(o)
+                o["items"]=self._order_items(c,o["id"])
             return orders
     def advance(self,r,oid,expected):
         if expected not in STAGES[:-1]: raise RuleError("Order cannot advance.")
@@ -228,7 +326,7 @@ class Store:
     def table_totals(self,r,day):
         result={}
         for o in self.paid_orders(r,day):
-            entry=result.setdefault(o["table_id"],{"table":o["label"],"orders":0,"total_paise":0,"items":0})
+            entry=result.setdefault(o["table_id"],{"table":"Takeaway" if o["order_type"]=="TAKEAWAY" else o["label"],"order_type":o["order_type"],"orders":0,"total_paise":0,"items":0})
             entry["orders"]+=1
             entry["total_paise"]+=o["total_paise"]
             entry["items"]+=sum(i["qty"] for i in o["items"])
@@ -248,6 +346,10 @@ class Store:
             for i in o["items"]:
                 name=i["name"]
                 dishes[name]=dishes.get(name,0)+i["qty"]
-        return {"orders":len(orders),"customers":sum(visits.values()),"visits":len(visits),
+        channels={kind:{"orders":0,"revenue":0} for kind in ("DINE_IN","TAKEAWAY")}
+        for o in orders:
+            channels[o["order_type"]]["orders"]+=1
+            channels[o["order_type"]]["revenue"]+=o["total_paise"]
+        return {"channels":channels,"orders":len(orders),"customers":sum(visits.values()),"visits":len(visits),
                 "revenue":sum(o["total_paise"] for o in orders),
                 "items":sum(dishes.values()),"dishes":dishes,"records":orders}
