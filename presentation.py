@@ -30,18 +30,26 @@ def encode_image(raw, max_size=(960,720)):
     except (ValueError,OSError,UnidentifiedImageError,Image.DecompressionBombError):
         raise RuleError("This image could not be read. Use a valid JPG, PNG or WEBP under 20 megapixels.") from None
 
-def chime():
+def chime(service=False):
     buf=io.BytesIO()
     rate=16000
     with wave.open(buf,"wb") as w:
         w.setparams((1,2,rate,0,"NONE","not compressed"))
-        for hz in (660,880):
+        for hz in ((1040,780,1040) if service else (660,880)):
             frames=[]
             for i in range(int(rate*.20)):
                 envelope=min(1,i/160,(rate*.20-i)/400)
                 frames.append(struct.pack("<h",int(7000*envelope*math.sin(2*math.pi*hz*i/rate))))
             w.writeframes(b"".join(frames)+b"\x00\x00"*800)
     return buf.getvalue()
+
+def instruction_groups(item):
+    """Grouped quantities with the same nonempty instruction (one per portion)."""
+    grouped={}
+    for note in item.get("instructions",[]):
+        if note:
+            grouped[note]=grouped.get(note,0)+1
+    return [(qty,note) for note,qty in grouped.items()]
 
 def receipt_pdf(order, restaurant):
     buf=io.BytesIO()
@@ -52,11 +60,13 @@ def receipt_pdf(order, restaurant):
     def money(paise):
         return f"INR {paise/100:,.2f}"
     story=[p(restaurant,"Title"),p("SMART DINE | SIMULATED PAYMENT RECEIPT","Heading2"),
-           p(f"Table: {order['label']} | Order: #{order['id'][:8].upper()}"),
+           p(f"{'Pickup' if order.get('order_type')=='TAKEAWAY' else 'Table'}: {order['label']} | Order: #{order['id'][:8].upper()}"),
            p(f"Business date: {order.get('business_date') or '-'}"),Spacer(1,12)]
     rows=[[p("Dish"),p("Qty"),p("Unit price"),p("Amount")]]
     for item in order["items"]:
         rows.append([p(item["name"]),p(item["qty"]),p(money(item["unit_paise"])),p(money(item["qty"]*item["unit_paise"]))])
+        for qty,note in instruction_groups(item):
+            rows.append([p(f"Preference ({qty} portion(s)): {note}"),"","",""])
     table=Table(rows,colWidths=[225,45,90,90],repeatRows=1)
     table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#CDEAE2")),("VALIGN",(0,0),(-1,-1),"TOP"),("LINEBELOW",(0,0),(-1,-1),.4,colors.lightgrey),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)]))
     story += [table,Spacer(1,12),p("Total: "+money(order["total_paise"]),"Heading2"),p("Test reference: "+str(order.get("payment_ref") or "-")),p("SIMULATION ONLY — NOT A TAX INVOICE. No real money collected.")]

@@ -11,8 +11,8 @@ import pandas as pd
 import qrcode
 import streamlit as st
 from streamlit.components.v1 import html as component_html
-from store import Store, RuleError, STAGES, ident, today
-from presentation import encode_image, chime, receipt_pdf
+from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
+from presentation import encode_image, chime, receipt_pdf, instruction_groups
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -126,6 +126,11 @@ h1,h2,h3 {letter-spacing:-.025em}
 .sd-report td {background:#fff;color:#172554!important;font-size:16px;font-weight:700!important;padding:11px 14px;border-bottom:1px solid #cbd5e1;vertical-align:top}
 .sd-report tr:nth-child(even) td {background:#e8eff8}
 .sd-report td.sd-table-name {background:#9a3412!important;color:#fff!important;white-space:nowrap}
+.sd-preferences {background:#fff7ed;border-left:5px solid #c2410c;color:#7c2d12;padding:10px 14px;font-weight:700;overflow-wrap:anywhere}
+.sd-preferences strong {display:block;color:#7c2d12;margin-bottom:4px}
+.sd-service-alert {border-radius:10px;padding:14px;margin:8px 0;background:#991b1b;color:#fff;font-weight:750}
+.sd-service-alert.ack {background:#075e54}
+.sd-takeaway {display:inline-block;background:#1e40af;color:#fff;padding:8px 14px;border-radius:9px;font-weight:800;margin:4px 0 10px}
 </style>""", unsafe_allow_html=True)
 
 def cfg(k,default=""):
@@ -204,8 +209,13 @@ def fail(e):
 def table_badge(label):
     st.markdown(f'<div class="table-badge">{html.escape(str(label))}</div>',unsafe_allow_html=True)
 
-def status_badge(status):
-    labels={"NEW":"New order","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
+def order_badge(o):
+    if o.get("order_type")=="TAKEAWAY":
+        st.markdown(f'<div class="sd-takeaway">🛍️ {html.escape(o["label"])}</div>',unsafe_allow_html=True)
+    else: table_badge(o["label"])
+
+def status_badge(status,takeaway=False):
+    labels={"NEW":"New order","PREPARING":"Preparing","READY":"Ready for collection" if takeaway else "Ready to serve","SERVED":"Collected" if takeaway else "Served"}
     tone=status.lower() if status in labels else "served"
     st.markdown(f'<div class="sd-status sd-status-{tone}">{html.escape(labels.get(status,str(status)))}</div>',unsafe_allow_html=True)
 
@@ -229,8 +239,29 @@ def styled_tables(data):
     return frame.style.set_properties(subset=["Table"],**{"background-color":"#9a3412","color":"#ffffff","font-weight":"bold"}) if "Table" in frame.columns else frame
 
 def details(o):
-    rows="".join(f'<div class="sd-receipt-row"><span>{html.escape(str(i["qty"]))} × {html.escape(i["name"])}</span><span>{html.escape(money(i["qty"]*i["unit_paise"]))}</span></div>' for i in o["items"])
+    parts=[]
+    for i in o["items"]:
+        parts.append(f'<div class="sd-receipt-row"><span>{html.escape(str(i["qty"]))} × {html.escape(i["name"])}</span><span>{html.escape(money(i["qty"]*i["unit_paise"]))}</span></div>')
+        groups=instruction_groups(i)
+        if groups:
+            instructions="".join(f'<div>{qty} portion(s): {html.escape(note)}</div>' for qty,note in groups)
+            parts.append('<div class="sd-preferences"><strong>Special cooking instructions</strong>'+instructions+'</div>')
+    rows="".join(parts)
     st.markdown(f'<div class="sd-receipt">{rows}<div class="sd-receipt-total"><span>Total</span><span>{html.escape(money(o["total_paise"]))}</span></div></div>',unsafe_allow_html=True)
+
+def status_text(o):
+    if o.get("order_type")=="TAKEAWAY":
+        return {"READY":"Ready for collection","SERVED":"Collected"}.get(o["status"],o["status"].title())
+    return o["status"].title()
+
+def channel_name(kind):
+    return "Takeaway" if kind=="TAKEAWAY" else "Dine-in"
+
+def revenue_channels(orders):
+    totals=st.columns(2)
+    for col,kind,tone in zip(totals,("DINE_IN","TAKEAWAY"),("blue","amber")):
+        subset=[o for o in orders if o["order_type"]==kind]
+        kpi(col,channel_name(kind)+" · "+str(len(subset))+" paid order(s)",money(sum(o["total_paise"] for o in subset)),tone)
 
 def install_checkout_guard():
     # Capture taps in the browser before the Streamlit round trip.
@@ -278,8 +309,13 @@ def track(k, *, inline=False):
             return
         action=st.session_state.get("payment_action")
         busy=bool(action and action[0]==k)
-        table_badge(o["label"])
+        takeaway=o["order_type"]=="TAKEAWAY"
+        if takeaway and o["payment_status"]!="PAID":
+            st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY · Pickup at the counter</div>',unsafe_allow_html=True)
+        else: order_badge(o)
         st.subheader(f'Order #{o["id"][:8].upper()}')
+        if takeaway and o["payment_status"]=="PAID":
+            st.info(f'Your collection token: **{o["collection_token"]}**. Show it at the pickup counter.')
         st.caption("Simulated payment · No money collected through Razorpay")
         if o["payment_status"]!="PAID":
             attempt=st.session_state.get("payment_attempt",0)
@@ -319,16 +355,18 @@ def track(k, *, inline=False):
             st.success("Test payment confirmed · Sent to kitchen")
             st.markdown(f'**Paid total: {money(o["total_paise"])}**')
             if o["status"]=="READY":
+                ready_title="Ready for collection!" if takeaway else "Ready to be served!"
+                ready_detail="Please collect your order at the counter." if takeaway else "Your food is ready. Enjoy your meal!"
                 st.markdown(
-                    '<div class="ready-alert" role="status">'
+                    '<div class="ready-alert" role="status">' 
                     '<span class="ready-light" aria-hidden="true"></span>'
-                    '<div><strong>Ready to be served!</strong>'
-                    '<small>Your food is ready. Enjoy your meal!</small></div></div>',
+                    f'<div><strong>{ready_title}</strong>'
+                    f'<small>{ready_detail}</small></div></div>',
                     unsafe_allow_html=True,
                 )
             step=STAGES.index(o["status"])
-            st.progress((step+1)/4,text=f'Current status: {o["status"].title()}')
-            for idx,label in enumerate(("Order received","Preparing your food","Ready to serve","Served")):
+            st.progress((step+1)/4,text=f'Current status: {status_text(o)}')
+            for idx,label in enumerate(("Order received","Preparing your food","Ready for collection" if takeaway else "Ready to serve","Collected" if takeaway else "Served")):
                 st.write(("✅" if idx<=step else "○")+"  "+label)
             with st.expander("Receipt · simulated payment",expanded=True):
                 details(o)
@@ -338,8 +376,10 @@ def track(k, *, inline=False):
                 st.caption("Status refreshes every 5 seconds while this page is open.")
             st.caption("Bookmark this page or use the private tracking link below. Do not share it publicly.")
             st.link_button("Private order tracking link",base+"?"+urlencode({"order":k}))
+            if not takeaway:
+                service_bell_ui(o["table_token"])
         if not inline and st.query_params.get("table"):
-            st.link_button("Return to table menu",base+"?"+urlencode({"table":st.query_params["table"]}))
+            st.link_button("Return to menu",base+"?"+urlencode({"table":st.query_params["table"]}))
     if inline:
         # The checkout dialog is already a fragment. Live tracking remains
         # available on the private tracking page after payment.
@@ -381,18 +421,77 @@ def set_quantity(item_id, key):
         st.session_state.cart[item_id]=qty
     else:
         st.session_state.cart.pop(item_id,None)
+        st.session_state.get("instructions",{}).pop(item_id,None)
+
+def service_bell_ui(tkn):
+    key="service_request_"+tkn
+    try:
+        request=db.service_status(tkn,st.session_state.get(key))
+        with st.container(border=True):
+            st.markdown("**🔔 Need assistance?**")
+            if request and request["status"]!="RESOLVED":
+                st.session_state[key]=request["id"]
+                if request["status"]=="ACKNOWLEDGED":
+                    st.success("Staff acknowledged your request: "+request["reason"])
+                else: st.warning("Staff have been called: "+request["reason"])
+                st.caption("Please wait; there is no need to send another request.")
+            else:
+                if request: st.success("Your assistance request was completed.")
+                reason=st.selectbox("How can we help?",SERVICE_REASONS,key="service_reason_"+tkn)
+                if st.button("🔔 Call restaurant staff",key="call_staff_"+tkn,use_container_width=True):
+                    request=db.service_request(tkn,reason)
+                    st.session_state[key]=request["id"]
+                    st.rerun()
+    except Exception as e: fail(e)
+
+@st.fragment(run_every="5s")
+def customer_service_bell(tkn):
+    # Independent refresh keeps menu quantity and preference inputs untouched.
+    service_bell_ui(tkn)
+
+def cart_preferences(item_id,quantity,locked):
+    """Store preferences separately from quantity widgets and allow per-portion customization."""
+    saved=st.session_state.instructions
+    old=saved.get(item_id,[])
+    values=(old+[""]*quantity)[:quantity]
+    key="pref_"+st.session_state.checkout_request+"_"+item_id
+    if quantity>1:
+        st.session_state.setdefault(key+"_split",len(set(values))>1)
+        split=st.checkbox("Different instructions for each portion",key=key+"_split",disabled=locked)
+    else: split=False
+    if split:
+        new=[]
+        for n,note in enumerate(values):
+            field=key+"_"+str(n)
+            st.session_state.setdefault(field,note)
+            new.append(st.text_input(f"Portion {n+1} · optional",max_chars=MAX_INSTRUCTION,
+                                     key=field,disabled=locked,placeholder="e.g. Mild, dry, no sugar"))
+        values=new
+    else:
+        field=key+"_all"
+        st.session_state.setdefault(field,values[0] if values else "")
+        note=st.text_input("Special cooking instructions (optional)",key=field,max_chars=MAX_INSTRUCTION,
+                           disabled=locked,placeholder="e.g. Extra spicy, gravy, no sugar")
+        values=[note]*quantity
+    saved[item_id]=values
 
 def customer(t):
-    hero("Discover your next favourite.", "Fresh flavours · order right from your table",t["restaurant_id"])
+    takeaway=t.get("order_type")=="TAKEAWAY"
+    hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
     install_checkout_guard()
-    st.markdown(f'<div class="table-badge">📍 {html.escape(t["label"])}</div>',unsafe_allow_html=True)
-    st.caption("Please confirm this is your table before placing an order.")
+    if takeaway:
+        st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY · Pickup at the counter</div>',unsafe_allow_html=True)
+        st.caption("Receive a unique collection token after test payment.")
+    else:
+        st.markdown(f'<div class="table-badge">📍 {html.escape(t["label"])}</div>',unsafe_allow_html=True)
+        st.caption("Please confirm this is your table before placing an order.")
     tkn=t["token"]
     if st.session_state.get("table_token")!=tkn:
-        st.session_state.update(table_token=tkn,visit=ident(),cart={},party=1,orders=[],checkout_request=ident())
+        st.session_state.update(table_token=tkn,visit=ident(),cart={},instructions={},party=1,orders=[],checkout_request=ident())
         for key in ("active_checkout","checkout_queued","payment_action","checkout_menu_ids","checkout_snapshot"):
             st.session_state.pop(key,None)
+    st.session_state.setdefault("instructions",{})
     active=st.session_state.get("active_checkout")
     selected=st.query_params.get("order") or active
     current=None
@@ -404,6 +503,7 @@ def customer(t):
             st.rerun()
         if current["payment_status"]=="PAID" and active==selected and st.session_state.get("cleared_checkout")!=selected:
             st.session_state.cart={}
+            st.session_state.instructions={}
             st.session_state.cleared_checkout=selected
             for key in list(st.session_state):
                 if key.startswith("qty_"+tkn+"_"): del st.session_state[key]
@@ -425,13 +525,16 @@ def customer(t):
     unavailable=[] if locked else [k for k,v in cart.items() if k not in lookup or v>lookup[k]["stock"]]
     for k in unavailable:
         if k in lookup: cart[k]=min(cart[k],lookup[k]["stock"])
-        else: cart.pop(k,None)
+        else: cart.pop(k,None); st.session_state.instructions.pop(k,None)
         st.session_state.pop("qty_"+tkn+"_"+k,None)
     if unavailable: st.warning("Availability changed. Please review your updated cart.")
     top=st.columns(2)
     kpi(top[0],"Items in your cart",sum(cart.values()),"blue")
     kpi(top[1],"Current total",money(current["total_paise"] if current else sum(q*lookup[k]["price_paise"] for k,q in cart.items() if k in lookup)),"teal")
-    st.number_input("Guests in your party",1,30,key="party",disabled=locked)
+    if not takeaway:
+        st.number_input("Guests in your party",1,30,key="party",disabled=locked)
+        if not current and not queued:
+            customer_service_bell(tkn)
     filter_a,filter_b=st.columns([2,1])
     search=filter_a.text_input("Search dishes",placeholder="Try biryani or brownie",key="search_"+tkn).strip().lower()
     cats=["All"]+sorted({i["category"] for i in items})
@@ -466,8 +569,8 @@ def customer(t):
                 except Exception as exc:
                     fail(exc)
                 else:
-                    if selected!=active and not active:
-                        st.session_state.cart={i["item_id"]:i["qty"] for i in current["items"]}
+                    st.session_state.cart={i["item_id"]:i["qty"] for i in current["items"]}
+                    st.session_state.instructions={i["item_id"]:i.get("instructions",[""]*i["qty"]) for i in current["items"]}
                     st.session_state.pop("active_checkout",None)
                     st.session_state.checkout_request=ident()
                     st.query_params.pop("order",None)
@@ -476,6 +579,7 @@ def customer(t):
                 if active==selected:
                     st.session_state.pop("active_checkout",None)
                     st.session_state.checkout_request=ident()
+                    if takeaway: st.session_state.visit=ident()
                 st.query_params.pop("order",None)
                 st.rerun()
 
@@ -488,6 +592,9 @@ def customer(t):
     for k,q in cart.items():
         m=lookup[k]; total+=q*m["price_paise"]
         st.write(f'{q} × {m["name"]} · {money(q*m["price_paise"])}')
+        cart_preferences(k,q,locked)
+    if cart:
+        st.caption("For food allergies, please confirm directly with restaurant staff before ordering.")
     kpi(st,"Total",money(total),"teal")
     attempt=st.session_state.get("checkout_attempt",0)
     with st.container(key=f"checkout_tap_continue_{attempt}"):
@@ -504,9 +611,9 @@ def customer(t):
             kpi(st,"Total",money(total),"teal")
             st.info("Preparing your test payment…")
         preparation_dialog()
-        snapshot=st.session_state.setdefault("checkout_snapshot",(dict(cart),int(st.session_state.party)))
+        snapshot=st.session_state.setdefault("checkout_snapshot",(dict(cart),1 if takeaway else int(st.session_state.party),{k:list(st.session_state.instructions.get(k,[""]*q)) for k,q in cart.items()}))
         try:
-            o=db.checkout(tkn,snapshot[0],st.session_state.visit,snapshot[1],st.session_state.checkout_request)
+            o=db.checkout(tkn,snapshot[0],st.session_state.visit,snapshot[1],st.session_state.checkout_request,instructions=snapshot[2])
         except RuleError as exc:
             st.session_state.checkout_error=str(exc)
             st.session_state.pop("checkout_snapshot",None)
@@ -526,9 +633,9 @@ def customer(t):
         st.subheader("Your previous orders in this session")
         for k in dict.fromkeys(st.session_state.orders):
             o=db.order(k)
-            if o and st.button(f'#{o["id"][:8].upper()} · {o["status"]}',key="previous_"+k):
+            if o and st.button(f'{o.get("collection_token") or "#"+o["id"][:8].upper()} · {status_text(o)}',key="previous_"+k):
                 st.query_params["order"]=k; st.rerun()
-    if not cart and st.button("Start a new dining visit"):
+    if not cart and st.button("Start a new pickup order" if takeaway else "Start a new dining visit"):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
     with st.expander("Illustrative food photo credits"):
         for filename,author,license_id in DEMO_PHOTOS.values():
@@ -557,11 +664,12 @@ def staff_login():
     st.sidebar.caption("SIGNED IN AS "+role.upper())
     if st.sidebar.button("Sign out"):
         del st.session_state.role;st.rerun()
-    pages={"Owner":["Overview","Menu & stock","Tables & QR","Branding","Kitchen","Billing"],"Kitchen":["Kitchen"],"Billing":["Billing"]}[role]
+    pages={"Owner":["Overview","Menu & stock","Tables & QR","Branding","Kitchen","Billing","Service bell"],"Kitchen":["Kitchen","Service bell"],"Billing":["Billing","Service bell"]}[role]
     return st.sidebar.radio("Workspace",pages)
 
 @st.fragment(run_every="5s")
 def overview():
+    staff_service_panel()
     st.subheader("Daily performance")
     d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
     s=db.stats(rid,d)
@@ -571,7 +679,8 @@ def overview():
     cols=st.columns(2)
     kpi(cols[0],"Guests (estimated)",s["customers"],"purple")
     kpi(cols[1],"Items ordered",s["items"],"amber")
-    st.caption(f'{s["visits"]} paid dining visits · Counts guests once per browser visit per day · refreshed every 5 seconds')
+    st.caption(f'{s["visits"]} paid visits · Includes one estimated guest per takeaway visit · refreshed every 5 seconds')
+    revenue_channels(s["records"])
     if s["dishes"]:
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
         st.subheader("Popular dishes")
@@ -587,8 +696,9 @@ def overview():
         kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
-        activity=[{"Table":o["label"],"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":o["status"].title(),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
+        activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
         report_table(activity)
+        st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
     stock=db.menu(rid)
     low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
     st.subheader("Low-stock alerts")
@@ -602,8 +712,36 @@ def overview():
     if not low: st.success("No low-stock alerts.")
 
 
+def staff_service_panel():
+    requests=db.service_queue(rid)
+    pending={r["id"] for r in requests if r["status"]=="PENDING"}
+    previous=st.session_state.get("service_seen_"+rid,set())
+    st.session_state["service_seen_"+rid]=pending
+    with st.container(border=True):
+        st.markdown("**🔔 Service bell · "+str(len(requests))+" open request(s)**")
+        sound=st.toggle("Enable assistance buzzer",key="service_sound")
+        test=st.button("Test assistance buzzer",key="test_service_sound") if sound else False
+        if sound and (pending-previous or test):
+            st.audio(chime(service=True),format="audio/wav",autoplay=True)
+            st.caption("If automatic audio is blocked, press Play. Keep this dashboard open.")
+        if not requests: st.caption("No open assistance requests.")
+        for request in requests:
+            waiting=request["status"]=="PENDING"
+            cls="sd-service-alert" if waiting else "sd-service-alert ack"
+            label="ASSISTANCE REQUESTED" if waiting else "ACKNOWLEDGED"
+            st.markdown(f'<div class="{cls}" role="status">🔔 {html.escape(request["label"])} · {label}<br>{html.escape(request["reason"])}</div>',unsafe_allow_html=True)
+            if st.button("Acknowledge request" if waiting else "Mark resolved",key="service_"+request["id"],type="primary"):
+                try: db.advance_service(rid,request["id"],request["status"]); st.rerun()
+                except Exception as e: fail(e)
+
+@st.fragment(run_every="5s")
+def service_page():
+    st.subheader("Customer assistance")
+    staff_service_panel()
+
 @st.fragment(run_every="5s")
 def kitchen():
+    staff_service_panel()
     st.subheader("Kitchen live queue")
     st.caption("Only paid test orders appear here. Auto-refresh every 5 seconds.")
     orders=db.paid_orders(rid,active=True)
@@ -623,28 +761,30 @@ def kitchen():
     if not orders: st.info("No active paid orders. New orders will appear automatically.")
     for o in sorted(orders,key=lambda x:x["created_at"]):
         with st.container(border=True):
-            table_badge(o["label"])
+            order_badge(o)
             st.markdown(f'### Order #{o["id"][:8].upper()}')
-            status_badge(o["status"])
+            status_badge(o["status"],o["order_type"]=="TAKEAWAY")
             st.caption("PAID (TEST)")
             details(o)
             next_status=STAGES[STAGES.index(o["status"])+1]
             with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
-                if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
+                if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
                     try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
                     except Exception as e: fail(e)
 
 @st.fragment(run_every="5s")
 def billing():
+    staff_service_panel()
     st.subheader("Billing & payment records")
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
     orders=db.paid_orders(rid,day)
     kpi(st,"Total simulated collections",money(sum(o["total_paise"] for o in orders)),"teal")
+    revenue_channels(orders)
     if not orders: st.info("No paid test receipts yet.")
     else:
-        st.markdown("### Table-wise daily collections")
+        st.markdown("### Table-wise and takeaway daily collections")
         totals=db.table_totals(rid,day)
-        table_data=pd.DataFrame([{"Table":x["table"],"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
+        table_data=pd.DataFrame([{"Table":x["table"],"Order type":channel_name(x["order_type"]),"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
         report_table(table_data)
         st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
         st.markdown("### Individual order receipts")
@@ -653,11 +793,11 @@ def billing():
     for o in orders:
         with st.container(key="billing_order_"+o["id"]):
             with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
-                table_badge(o["label"])
+                order_badge(o)
                 st.markdown(f'<div class="sd-order-head">Order #{html.escape(o["id"][:8].upper())} · PAID (TEST)</div>',unsafe_allow_html=True)
                 details(o)
                 st.caption("PAID (TEST) · "+o["payment_ref"])
-                receipt="AIOLUTION SMART DINE — TEST RECEIPT\n"+restaurant_name+"\n"+o["label"]+"\n"+"\n".join(f'{i["qty"]} x {i["name"]} @ {money(i["unit_paise"])}' for i in o["items"])+"\nTotal "+money(o["total_paise"])+"\nSIMULATION — NOT A TAX INVOICE"
+                receipt="AIOLUTION SMART DINE — TEST RECEIPT\n"+restaurant_name+"\n"+o["label"]+"\n"+"\n".join(f'{i["qty"]} x {i["name"]} @ {money(i["unit_paise"])}'+ "".join(f"\n  Preference ({qty} portion(s)): {note}" for qty,note in instruction_groups(i)) for i in o["items"])+"\nTotal "+money(o["total_paise"])+"\nSIMULATION — NOT A TAX INVOICE"
                 st.download_button("Download test receipt",receipt,file_name=f'receipt-{o["id"][:8]}.txt',key="receipt_"+o["id"])
                 st.download_button("Download PDF test receipt",receipt_pdf(o,restaurant_name),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="pdf_"+o["id"])
 
@@ -747,20 +887,28 @@ def tables_ui():
             else:
                 try: db.add_table(rid,label); st.rerun()
                 except Exception as e: fail(e)
-    for t in db.tables(rid):
+    def qr_card(t,takeaway=False):
         with st.container(border=True):
-            table_badge(t["label"])
+            if takeaway:
+                st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY QR</div>',unsafe_allow_html=True)
+            else: table_badge(t["label"])
             url=base+"?"+urlencode({"table":t["token"]})
             qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=12,border=4)
             qr.add_data(url); qr.make(fit=True)
             buf=io.BytesIO(); qr.make_image(fill_color="black",back_color="white").save(buf,format="PNG")
             st.image(buf.getvalue(),width=320)
             st.markdown("**AIOLUTION SmartDine · Scan · Order · Enjoy**")
-            st.caption("Scan with your phone camera to open the customer menu.")
-            st.download_button("Download QR Code",buf.getvalue(),file_name=f'table-{t["id"][:8]}.png',mime="image/png",key="qr_"+t["id"],use_container_width=True)
-            st.link_button("Open Customer Menu",url,use_container_width=True,type="primary")
+            st.caption("Display at the pickup counter." if takeaway else "Scan with your phone camera to open the customer menu.")
+            st.download_button("Download QR Code",buf.getvalue(),file_name="takeaway-qr.png" if takeaway else f'table-{t["id"][:8]}.png',mime="image/png",key="qr_"+t["id"],use_container_width=True)
+            st.link_button("Open Takeaway Menu" if takeaway else "Open Customer Menu",url,use_container_width=True,type="primary")
             with st.expander("Show / Copy Menu Link"):
                 st.code(url,language=None)
+    st.markdown("### Takeaway QR")
+    try: qr_card(db.takeaway_point(rid),True)
+    except Exception as e: fail(e)
+    st.markdown("### Dine-in table QR codes")
+    for t in db.tables(rid):
+        qr_card(t)
 
 if st.query_params.get("table"):
     t=db.table(st.query_params["table"])
@@ -771,7 +919,7 @@ elif st.query_params.get("order"):
     hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
-    {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui}[page]()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.4.1")
+    {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]()
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.5")
 
 
