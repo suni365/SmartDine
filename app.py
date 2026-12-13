@@ -130,6 +130,9 @@ h1,h2,h3 {letter-spacing:-.025em}
 .sd-preferences strong {display:block;color:#7c2d12;margin-bottom:4px}
 .sd-service-alert {border-radius:10px;padding:14px;margin:8px 0;background:#991b1b;color:#fff;font-weight:750}
 .sd-service-alert.ack {background:#075e54}
+.sd-service-light {display:inline-block;width:13px;height:13px;margin-right:8px;vertical-align:baseline;background:#fff;border-radius:50%;animation:sd-service-pulse 1.3s ease-in-out infinite}
+@keyframes sd-service-pulse {0%,100%{opacity:1;box-shadow:0 0 0 0 #fff9} 50%{opacity:.65;box-shadow:0 0 0 7px #ffffff22}}
+@media(prefers-reduced-motion:reduce){.sd-service-light{animation:none}}
 .sd-takeaway {display:inline-block;background:#1e40af;color:#fff;padding:8px 14px;border-radius:9px;font-weight:800;margin:4px 0 10px}
 </style>""", unsafe_allow_html=True)
 
@@ -296,14 +299,25 @@ def queue_payment(k,action):
     st.session_state.setdefault("payment_action",(k,action))
 
 
-def track(k, *, inline=False):
+def track(k, *, inline=False, show_return=True):
     try:
         initial=db.order(k)
     except Exception as exc:
         fail(exc); st.button("Retry order"); return
 
+    if inline and initial and initial["payment_status"]=="PAID":
+        # Another browser may have completed this checkout while its dialog was open.
+        st.rerun()
+        return
+
     def panel():
-        o=initial if initial is None or initial["payment_status"]!="PAID" else db.order(k)
+        try:
+            # Every timed refresh reads the latest persisted kitchen state.
+            o=initial if initial is None or initial["payment_status"]!="PAID" else db.order(k)
+        except Exception as exc:
+            fail(exc)
+            st.caption("Reconnecting to live order status. Keep this page open.")
+            return
         if not o:
             st.error("Invalid or expired order link.")
             return
@@ -373,16 +387,16 @@ def track(k, *, inline=False):
                 st.caption("Test reference: "+o["payment_ref"])
                 st.download_button("Download PDF test receipt",receipt_pdf(o,(db.branding(o["restaurant_id"]) or {"name":"Smart Dine"})["name"]),file_name=f'receipt-{o["id"][:8]}.pdf',mime="application/pdf",key="customer_pdf_"+o["id"])
             if not inline:
-                st.caption("Status refreshes every 5 seconds while this page is open.")
+                st.caption("Live kitchen status · refreshes every 5 seconds while this page is open.")
             st.caption("Bookmark this page or use the private tracking link below. Do not share it publicly.")
             st.link_button("Private order tracking link",base+"?"+urlencode({"order":k}))
             if not takeaway:
                 service_bell_ui(o["table_token"])
-        if not inline and st.query_params.get("table"):
+        if not inline and show_return and st.query_params.get("table"):
             st.link_button("Return to menu",base+"?"+urlencode({"table":st.query_params["table"]}))
     if inline:
-        # The checkout dialog is already a fragment. Live tracking remains
-        # available on the private tracking page after payment.
+        # Only unpaid checkouts use the dialog; paid orders use the
+        # independent auto-refreshing page fragment.
         panel()
     else:
         st.fragment(panel,run_every="5s" if initial and initial["payment_status"]=="PAID" else None)()
@@ -475,6 +489,21 @@ def cart_preferences(item_id,quantity,locked):
         values=[note]*quantity
     saved[item_id]=values
 
+@st.fragment(run_every="5s")
+def previous_orders_live():
+    if st.session_state.orders:
+        st.subheader("Your previous orders in this session")
+        for k in dict.fromkeys(st.session_state.orders):
+            try: o=db.order(k)
+            except Exception as exc:
+                fail(exc)
+                continue
+            if o:
+                ref=(o.get("collection_token") if o["payment_status"]=="PAID" else None) or "#"+o["id"][:8].upper()
+                if st.button(f'{ref} · {status_text(o)}',key="previous_"+k):
+                    st.query_params["order"]=k
+                    st.rerun()
+
 def customer(t):
     takeaway=t.get("order_type")=="TAKEAWAY"
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
@@ -489,14 +518,18 @@ def customer(t):
     tkn=t["token"]
     if st.session_state.get("table_token")!=tkn:
         st.session_state.update(table_token=tkn,visit=ident(),cart={},instructions={},party=1,orders=[],checkout_request=ident())
-        for key in ("active_checkout","checkout_queued","payment_action","checkout_menu_ids","checkout_snapshot"):
+        for key in ("active_checkout","checkout_queued","payment_action","checkout_menu_ids","checkout_snapshot","tracking_party"):
             st.session_state.pop(key,None)
     st.session_state.setdefault("instructions",{})
     active=st.session_state.get("active_checkout")
     selected=st.query_params.get("order") or active
     current=None
     if selected:
-        current=db.order(selected)
+        try: current=db.order(selected)
+        except Exception as exc:
+            fail(exc)
+            st.button("Retry order")
+            return
         if not current or current["table_id"]!=t["id"]:
             st.query_params.pop("order",None)
             st.session_state.pop("active_checkout",None)
@@ -507,6 +540,23 @@ def customer(t):
             st.session_state.cleared_checkout=selected
             for key in list(st.session_state):
                 if key.startswith("qty_"+tkn+"_"): del st.session_state[key]
+    # Paid customers must leave the payment dialog. Streamlit dialogs do not
+    # have an interval refresh, so display the live tracking fragment directly.
+    if current and current["payment_status"]=="PAID":
+        if not takeaway:
+            st.session_state.setdefault("tracking_party",current["party_size"] if active==selected else st.session_state.get("party",current["party_size"]))
+        st.subheader("Your live order status")
+        track(selected,show_return=False)
+        if st.button("Start another order" if active==selected else "Return to menu",type="primary",use_container_width=True,key="return_from_paid_"+selected):
+            if active==selected:
+                st.session_state.pop("active_checkout",None)
+                st.session_state.checkout_request=ident()
+                if takeaway: st.session_state.visit=ident()
+            if not takeaway:
+                st.session_state.party=st.session_state.pop("tracking_party",current["party_size"])
+            st.query_params.pop("order",None)
+            st.rerun()
+        return
     pending=bool(current and current["payment_status"]!="PAID")
     queued=st.session_state.get("checkout_queued",False)
     checkout_snapshot=st.session_state.get("checkout_snapshot")
@@ -575,13 +625,6 @@ def customer(t):
                     st.session_state.checkout_request=ident()
                     st.query_params.pop("order",None)
                     st.rerun()
-            if not pending and st.button("Start another order"):
-                if active==selected:
-                    st.session_state.pop("active_checkout",None)
-                    st.session_state.checkout_request=ident()
-                    if takeaway: st.session_state.visit=ident()
-                st.query_params.pop("order",None)
-                st.rerun()
 
         payment_dialog()
         return
@@ -629,12 +672,7 @@ def customer(t):
             st.session_state.pop("checkout_queued",None)
         st.session_state.checkout_attempt=attempt+1
         st.rerun()
-    if st.session_state.orders:
-        st.subheader("Your previous orders in this session")
-        for k in dict.fromkeys(st.session_state.orders):
-            o=db.order(k)
-            if o and st.button(f'{o.get("collection_token") or "#"+o["id"][:8].upper()} · {status_text(o)}',key="previous_"+k):
-                st.query_params["order"]=k; st.rerun()
+    previous_orders_live()
     if not cart and st.button("Start a new pickup order" if takeaway else "Start a new dining visit"):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
     with st.expander("Illustrative food photo credits"):
@@ -719,17 +757,23 @@ def staff_service_panel():
     st.session_state["service_seen_"+rid]=pending
     with st.container(border=True):
         st.markdown("**🔔 Service bell · "+str(len(requests))+" open request(s)**")
+        st.session_state.setdefault("service_sound",st.session_state.get("service_sound_enabled",True))
         sound=st.toggle("Enable assistance buzzer",key="service_sound")
+        st.session_state.service_sound_enabled=sound
         test=st.button("Test assistance buzzer",key="test_service_sound") if sound else False
+        if sound:
+            st.caption("Keep this dashboard open. Test the buzzer once; if the browser blocks autoplay, press Play.")
         if sound and (pending-previous or test):
             st.audio(chime(service=True),format="audio/wav",autoplay=True)
-            st.caption("If automatic audio is blocked, press Play. Keep this dashboard open.")
+        if pending:
+            st.error(f"🔔 {len(pending)} table(s) need assistance. Please acknowledge the red alerts below.")
         if not requests: st.caption("No open assistance requests.")
         for request in requests:
             waiting=request["status"]=="PENDING"
             cls="sd-service-alert" if waiting else "sd-service-alert ack"
             label="ASSISTANCE REQUESTED" if waiting else "ACKNOWLEDGED"
-            st.markdown(f'<div class="{cls}" role="status">🔔 {html.escape(request["label"])} · {label}<br>{html.escape(request["reason"])}</div>',unsafe_allow_html=True)
+            light='<span class="sd-service-light" aria-hidden="true"></span>' if waiting else ""
+            st.markdown(f'<div class="{cls}" role="status">{light}🔔 {html.escape(request["label"])} · {label}<br>{html.escape(request["reason"])}</div>',unsafe_allow_html=True)
             if st.button("Acknowledge request" if waiting else "Mark resolved",key="service_"+request["id"],type="primary"):
                 try: db.advance_service(rid,request["id"],request["status"]); st.rerun()
                 except Exception as e: fail(e)
@@ -920,6 +964,6 @@ elif st.query_params.get("order"):
 else:
     page=staff_login()
     {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.5")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.5.1")
 
 
