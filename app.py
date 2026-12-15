@@ -11,6 +11,8 @@ import pandas as pd
 import qrcode
 import streamlit as st
 from streamlit.components.v1 import html as component_html
+from dining import DiningStore
+from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
 
@@ -140,7 +142,7 @@ def cfg(k,default=""):
     try: return os.environ.get(k) or st.secrets.get(k,default)
     except Exception: return os.environ.get(k,default)
 
-dburl=cfg("DATABASE_URL")
+dburl=cfg("SMARTDINE_V2_DEV_DATABASE_URL")
 demo=not dburl
 rid=cfg("RESTAURANT_ID","demo-restaurant")
 rname=cfg("RESTAURANT_NAME","AIOLUTION Kitchen")
@@ -154,7 +156,7 @@ if not demo and (payment_mode!="simulation" or any(len(p)<16 or p.startswith("RE
 
 @st.cache_resource
 def connect(url,restaurant,name,seed):
-    d=Store(url)
+    d=DiningStore(url,path="smart_dine_v2_demo.db")
     d.init(restaurant,name,seed)
     return d
 
@@ -508,6 +510,10 @@ def customer(t):
     takeaway=t.get("order_type")=="TAKEAWAY"
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
+    if not takeaway:
+        customer_service_bell(t["token"])
+        customer_group(db,t)
+        return
     install_checkout_guard()
     if takeaway:
         st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY · Pickup at the counter</div>',unsafe_allow_html=True)
@@ -787,8 +793,8 @@ def service_page():
 def kitchen():
     staff_service_panel()
     st.subheader("Kitchen live queue")
-    st.caption("Only paid test orders appear here. Auto-refresh every 5 seconds.")
-    orders=db.paid_orders(rid,active=True)
+    st.caption("Dine-in group orders arrive immediately; takeaway orders arrive after test payment. Auto-refresh every 5 seconds.")
+    orders=db.kitchen_orders(rid)
     sound=st.toggle("Enable new-order sound",key="kitchen_sound")
     test=st.button("Test sound",key="test_sound") if sound else False
     current={o["id"] for o in orders}
@@ -796,19 +802,30 @@ def kitchen():
     arrived=current-previous if previous is not None else set()
     st.session_state["kitchen_seen_"+rid]=current
     if arrived:
-        st.success(f"{len(arrived)} new paid order(s) received.")
+        st.success(f"{len(arrived)} new order(s) received.")
     if sound and (arrived or test):
         st.audio(chime(),format="audio/wav",autoplay=True)
         st.caption("If your browser blocks automatic sound, press Play. Keep this tab open.")
     c=st.columns(3)
     for col,status,tone in zip(c,STAGES[:3],("blue","amber","green")): kpi(col,status.title(),sum(o["status"]==status for o in orders),tone)
-    if not orders: st.info("No active paid orders. New orders will appear automatically.")
+    if not orders: st.info("No active orders. New orders will appear automatically.")
     for o in sorted(orders,key=lambda x:x["created_at"]):
         with st.container(border=True):
             order_badge(o)
             st.markdown(f'### Order #{o["id"][:8].upper()}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
-            st.caption("PAID (TEST)")
+            if o.get("group_id"):
+                st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
+            else: st.caption("PAID (TEST)")
+            if o.get("allergies") or o.get("comment"):
+                st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
+                st.write(o.get("comment",""))
+                if not o["acknowledged_at"]:
+                    if st.button("Acknowledge and check with guest",key="allergy_"+o["id"]):
+                        try: db.acknowledge_allergy(rid,o["id"]);st.rerun(scope="fragment")
+                        except Exception as e: fail(e)
+                    continue
+                st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
             details(o)
             next_status=STAGES[STAGES.index(o["status"])+1]
             with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
@@ -821,6 +838,7 @@ def billing():
     staff_service_panel()
     st.subheader("Billing & payment records")
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
+    staff_bills(db,rid,day)
     orders=db.paid_orders(rid,day)
     kpi(st,"Total simulated collections",money(sum(o["total_paise"] for o in orders)),"teal")
     revenue_channels(orders)
@@ -834,7 +852,9 @@ def billing():
         st.markdown("### Individual order receipts")
     restaurant_name=(db.branding(rid) or {"name":rname})["name"]
     st.write(restaurant_name)
+    grouped_visits={g["id"] for g in db.staff_groups(rid,day)}
     for o in orders:
+        if o["visit_id"] in grouped_visits: continue
         with st.container(key="billing_order_"+o["id"]):
             with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
                 order_badge(o)
@@ -952,6 +972,7 @@ def tables_ui():
     except Exception as e: fail(e)
     st.markdown("### Dine-in table QR codes")
     for t in db.tables(rid):
+        seat_settings(db,rid,t)
         qr_card(t)
 
 if st.query_params.get("table"):
@@ -964,6 +985,7 @@ elif st.query_params.get("order"):
 else:
     page=staff_login()
     {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.5.1")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2 dining groups · DEVELOPMENT DEMO")
+
 
 
