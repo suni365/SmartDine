@@ -280,7 +280,7 @@ class Store:
         with self.tx(True) as c:
             lock=" FOR UPDATE" if self.url else ""
             o=self.one(c,"SELECT * FROM orders WHERE tracking_token=?"+lock,(k,))
-            if not o or o["payment_status"]=="PAID":
+            if not o or o["payment_status"]=="PAID" or self.one(c,"SELECT order_id FROM dining_group_orders WHERE order_id=?",(o["id"],)):
                 raise RuleError("This order can no longer be edited.")
             self.q(c,"INSERT INTO closed_checkouts VALUES (?) ON CONFLICT(order_id) DO NOTHING",(o["id"],))
 
@@ -290,6 +290,7 @@ class Store:
             lock=" FOR UPDATE" if self.url else ""
             o=self.one(c,"SELECT * FROM orders WHERE tracking_token=?"+lock,(k,))
             if not o: raise RuleError("Invalid order.")
+            if self.one(c,"SELECT order_id FROM dining_group_orders WHERE order_id=?",(o["id"],)): raise RuleError("Use the dining group bill.")
             if o["payment_status"]=="PAID": return
             if self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)):
                 raise RuleError("This checkout was closed. Return to the table menu.")
@@ -353,3 +354,4 @@ class Store:
         return {"channels":channels,"orders":len(orders),"customers":sum(visits.values()),"visits":len(visits),
                 "revenue":sum(o["total_paise"] for o in orders),
                 "items":sum(dishes.values()),"dishes":dishes,"records":orders}
+
