@@ -140,3 +140,30 @@ visit counting, restart persistence and restocking.
 - Database logic tested locally with SQLite. Actual Streamlit browser execution,
   PostgreSQL connectivity, mobile layout and hosted concurrency still require
   integration testing in the user's deployment environment.
+
+
+## Development branch: shared-table dining groups
+This branch is a development demo, not the deployed production application. It
+uses a separate SQLite file `smart_dine_v2_demo.db` by default, and ignores
+`DATABASE_URL`; only an explicitly configured test database at
+`SMARTDINE_V2_DEV_DATABASE_URL` can be used. Never point it at production.
+Run locally:
+```
+python -m pip install -r requirements.txt
+python -m unittest -v test_dining.py
+python -m streamlit run app.py --server.port 8502
+```
+Sign in as Owner with `owner-demo`, open Tables & QR, save the table's actual
+seat capacity, then open its QR menu on two separate browser sessions.
+Create a group, copy the private join code to a family member's session, and
+create a second independent group from another session at the same table.
+Submit orders; use Kitchen (`kitchen-demo`) to acknowledge any allergy note
+and advance orders to Served. Return to the customer screen and refresh;
+request a cash bill or simulate online payment. Billing (`billing-demo`) can
+confirm cash and clear seats once guests leave. The owner revenue report only
+includes paid orders. No real money is collected. Takeaway maintains its
+existing simulated advance-payment path. Customer status is refreshed manually.
+This is a simplified dining-group menu, not a complete mobile UX regression
+test; browser testing, PostgreSQL integration testing, tax invoicing, real
+payment integration, and restaurant operational/security validation remain
+necessary. No allergen-free preparation is guaranteed.
