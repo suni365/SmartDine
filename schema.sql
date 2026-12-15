@@ -68,3 +68,28 @@ CREATE TABLE IF NOT EXISTS service_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS service_one_open_per_table
  ON service_requests(table_id) WHERE status IN ('PENDING','ACKNOWLEDGED');
 CREATE INDEX IF NOT EXISTS service_by_table ON service_requests(table_id,created_at);
+
+
+-- V2 dining sessions: separate parties may occupy one physical table.
+CREATE TABLE IF NOT EXISTS table_seat_capacity (
+ table_id TEXT PRIMARY KEY REFERENCES dining_tables(id),
+ capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 30)
+);
+CREATE TABLE IF NOT EXISTS dining_groups (
+ id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ table_id TEXT NOT NULL REFERENCES dining_tables(id),
+ join_code TEXT NOT NULL UNIQUE, party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 30),
+ status TEXT NOT NULL CHECK(status IN ('OPEN','BILL_REQUESTED','PAID','CLOSED')),
+ created_at TEXT NOT NULL, payment_method TEXT CHECK(payment_method IN ('CASH','ONLINE_TEST')),
+ payment_ref TEXT UNIQUE, paid_at TEXT
+);
+CREATE INDEX IF NOT EXISTS dining_groups_table ON dining_groups(table_id,status);
+CREATE TABLE IF NOT EXISTS dining_group_orders (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ group_id TEXT NOT NULL REFERENCES dining_groups(id)
+);
+CREATE INDEX IF NOT EXISTS dining_group_orders_group ON dining_group_orders(group_id);
+CREATE TABLE IF NOT EXISTS order_allergies (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ allergies TEXT NOT NULL, comment TEXT NOT NULL, acknowledged_at TEXT
+);
