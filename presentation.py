@@ -60,7 +60,7 @@ def receipt_pdf(order, restaurant):
     def money(paise):
         return f"INR {paise/100:,.2f}"
     story=[p(restaurant,"Title"),p("SMART DINE | SIMULATED PAYMENT RECEIPT","Heading2"),
-           p(f"{'Pickup' if order.get('order_type')=='TAKEAWAY' else 'Table'}: {order['label']} | Order: #{order['id'][:8].upper()}"),
+           p(f"{'Pickup' if order.get('order_type')=='TAKEAWAY' else 'Table'}: {order['label']} | Order: #{order.get('display_ref',order['id'][:8].upper())}"),
            p(f"Business date: {order.get('business_date') or '-'}"),Spacer(1,12)]
     rows=[[p("Dish"),p("Qty"),p("Unit price"),p("Amount")]]
     for item in order["items"]:
@@ -70,5 +70,8 @@ def receipt_pdf(order, restaurant):
     table=Table(rows,colWidths=[225,45,90,90],repeatRows=1)
     table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#CDEAE2")),("VALIGN",(0,0),(-1,-1),"TOP"),("LINEBELOW",(0,0),(-1,-1),.4,colors.lightgrey),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)]))
     story += [table,Spacer(1,12),p("Total: "+money(order["total_paise"]),"Heading2"),p("Test reference: "+str(order.get("payment_ref") or "-")),p("SIMULATION ONLY — NOT A TAX INVOICE. No real money collected.")]
+    if "paid_paise" in order:
+        story += [p("Already paid: "+money(order["paid_paise"])),p("Outstanding balance: "+money(order["balance_paise"]))]
     doc.build(story)
     return buf.getvalue()
+

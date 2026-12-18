@@ -511,9 +511,12 @@ def customer(t):
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
     if not takeaway:
-        customer_service_bell(t["token"])
-        customer_group(db,t)
-        return
+        selected=st.query_params.get("order")
+        legacy=db.order(selected) if selected else None
+        if not legacy or legacy["table_id"]!=t["id"] or db.is_group_order(legacy["id"]):
+            customer_service_bell(t["token"])
+            customer_group(db,t,photo,photo_credits)
+            return
     install_checkout_guard()
     if takeaway:
         st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY · Pickup at the counter</div>',unsafe_allow_html=True)
@@ -681,6 +684,9 @@ def customer(t):
     previous_orders_live()
     if not cart and st.button("Start a new pickup order" if takeaway else "Start a new dining visit"):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
+    photo_credits()
+
+def photo_credits():
     with st.expander("Illustrative food photo credits"):
         for filename,author,license_id in DEMO_PHOTOS.values():
             license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
@@ -725,6 +731,14 @@ def overview():
     kpi(cols[1],"Items ordered",s["items"],"amber")
     st.caption(f'{s["visits"]} paid visits · Includes one estimated guest per takeaway visit · refreshed every 5 seconds')
     revenue_channels(s["records"])
+    pending=db.pending_summary(rid)
+    st.subheader("Live outstanding bills · all dates")
+    cols=st.columns(3)
+    kpi(cols[0],"Pending sales",money(pending["balance"]),"amber")
+    kpi(cols[1],"Unpaid orders",pending["orders"],"blue")
+    kpi(cols[2],"Open unpaid bills",pending["groups"],"purple")
+    if pending["records"]:
+        report_table([{"Table":o["label"],"Items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Outstanding":money(o["total_paise"])} for o in pending["records"]])
     if s["dishes"]:
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
         st.subheader("Popular dishes")
@@ -740,7 +754,7 @@ def overview():
         kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
-        activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
+        activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":db.display_ref(o["id"],"O")} for o in s["records"]]
         report_table(activity)
         st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
     stock=db.menu(rid)
@@ -812,10 +826,10 @@ def kitchen():
     for o in sorted(orders,key=lambda x:x["created_at"]):
         with st.container(border=True):
             order_badge(o)
-            st.markdown(f'### Order #{o["id"][:8].upper()}')
+            st.markdown(f'### Order #{db.display_ref(o["id"],"O")}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
             if o.get("group_id"):
-                st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
+                st.caption("Dining group #"+db.display_ref(o["group_id"],"G")+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
             else: st.caption("PAID (TEST)")
             if o.get("allergies") or o.get("comment"):
                 st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
@@ -985,7 +999,8 @@ elif st.query_params.get("order"):
 else:
     page=staff_login()
     {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2 dining groups · DEVELOPMENT DEMO")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.6 recovery · DEVELOPMENT DEMO")
+
 
 
 

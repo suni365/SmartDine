@@ -6,6 +6,17 @@ from store import Store, RuleError, ident, token, now, today, STAGES
 ALLERGENS = ("Peanuts / tree nuts", "Milk / dairy", "Eggs", "Wheat / gluten", "Fish / shellfish")
 
 class DiningStore(Store):
+    def _assign_ref(self,c,r,kind,entity_id):
+        row=self.one(c,"INSERT INTO display_counters VALUES (?,?,1) ON CONFLICT(restaurant_id,kind) DO UPDATE SET last_number=display_counters.last_number+1 RETURNING last_number",(r,kind))
+        self.q(c,"INSERT INTO display_refs VALUES (?,?,?,?)",(entity_id,r,kind,row["last_number"]))
+
+    def _display_ref(self,c,entity_id,kind):
+        row=self.one(c,"SELECT number FROM display_refs WHERE entity_id=? AND kind=?",(entity_id,kind))
+        return f"{kind}{row['number']:04d}" if row else entity_id[:8].upper()
+
+    def display_ref(self,entity_id,kind):
+        with self.tx() as c: return self._display_ref(c,entity_id,kind)
+
     def _table_lock(self,c,tid,r):
         t=self.one(c,"SELECT * FROM dining_tables WHERE id=? AND restaurant_id=?"+(" FOR UPDATE" if self.url else ""),(tid,r))
         if not t or self.one(c,"SELECT table_id FROM takeaway_points WHERE table_id=?",(tid,)):
@@ -45,6 +56,7 @@ class DiningStore(Store):
             for _ in range(10):
                 code=secrets.token_hex(8).upper()
                 if self.q(c,"INSERT INTO dining_groups(id,restaurant_id,table_id,join_code,party_size,status,created_at) VALUES (?,?,?,?,?,'OPEN',?) ON CONFLICT(join_code) DO NOTHING",(request_id,r,tid,code,party,now())).rowcount:
+                    self._assign_ref(c,r,"G",request_id)
                     return self._group(c,tid,code)
             raise RuleError("Could not create group. Try again.")
 
@@ -55,14 +67,20 @@ class DiningStore(Store):
 
     def _with_orders(self,c,g):
         g["orders"]=self.rows(c,"SELECT o.* FROM orders o JOIN dining_group_orders l ON l.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
-        for o in g["orders"]: o["items"]=self._order_items(c,o["id"])
+        g["display_ref"]=self._display_ref(c,g["id"],"G")
+        for o in g["orders"]:
+            o["items"]=self._order_items(c,o["id"])
+            o["display_ref"]=self._display_ref(c,o["id"],"O")
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
+        g["paid_paise"]=sum(o["total_paise"] for o in g["orders"] if o["payment_status"]=="PAID")
+        g["balance_paise"]=g["total_paise"]-g["paid_paise"]
         return g
 
-    def submit_group_order(self,tid,code,cart,request_id,allergies=(),comment="",instructions=None):
+    def submit_group_order(self,tid,code,cart,request_id,allergies=(),comment="",instructions=None, *, prepaid=False, expected_total=None):
         if not cart or any(type(q)!=int or not 1<=q<=100 for q in cart.values()): raise RuleError("Choose at least one available item.")
         if not isinstance(allergies,(list,tuple)) or not set(allergies)<=set(ALLERGENS): raise RuleError("Invalid allergy options.")
         if not isinstance(comment,str) or len(comment)>500: raise RuleError("Use up to 500 characters.")
+        if type(prepaid) is not bool or (expected_total is not None and (type(expected_total) is not int or expected_total<0)) or (prepaid and expected_total is None): raise RuleError("Review the order total first.")
         allergies=json.dumps(sorted(set(allergies)))
         comment=comment.strip()
         instructions=instructions or {}
@@ -75,20 +93,29 @@ class DiningStore(Store):
                 saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
                 a=self.one(c,"SELECT allergies,comment FROM order_allergies WHERE order_id=?",(request_id,))
                 if prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment}: raise RuleError("Request already used for another order.")
+                mode=self.one(c,"SELECT prepaid FROM group_order_modes WHERE order_id=?",(request_id,))
+                saved_notes=self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=? ORDER BY item_id,portion",(request_id,))
+                requested_notes=sorted((mid,n,note.strip()) for mid,notes in instructions.items() for n,note in enumerate(notes,1) if note.strip())
+                if bool(mode and mode["prepaid"])!=prepaid or (expected_total is not None and prev["total_paise"]!=expected_total) or [(n["item_id"],n["portion"],n["instruction"]) for n in saved_notes]!=requested_notes: raise RuleError("Request already used for another checkout.")
                 return prev
             if g["status"]!="OPEN": raise RuleError("This group's bill is already requested or paid.")
             items=[]
             for mid,qty in sorted(cart.items()):
-                m=self.one(c,"SELECT * FROM menu WHERE id=? AND restaurant_id=? AND active=1",(mid,g["restaurant_id"]))
+                m=self.one(c,"SELECT * FROM menu WHERE id=? AND restaurant_id=? AND active=1"+(" FOR UPDATE" if self.url else ""),(mid,g["restaurant_id"]))
                 if not m or not self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=?",(qty,mid,g["restaurant_id"],qty)).rowcount: raise RuleError("Stock changed; update your order.")
                 items.append((mid,m["name"],qty,m["price_paise"]))
             total=sum(q*p for _,_,q,p in items)
+            if expected_total is not None and total!=expected_total: raise RuleError("Prices changed. Review your cart and try again.")
             self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','NEW',?)",(request_id,g["restaurant_id"],tid,token(),g["id"],g["party_size"],now(),total))
             for i in items: self.q(c,"INSERT INTO order_items VALUES (?,?,?,?,?)",(request_id,*i))
             for mid,notes in instructions.items():
                 for n,note in enumerate(notes,1):
                     if note.strip(): self.q(c,"INSERT INTO order_item_instructions VALUES (?,?,?,?)",(request_id,mid,n,note.strip()))
             self.q(c,"INSERT INTO dining_group_orders VALUES (?,?)",(request_id,g["id"]))
+            self.q(c,"INSERT INTO group_order_modes VALUES (?,?)",(request_id,int(prepaid)))
+            self._assign_ref(c,g["restaurant_id"],"O",request_id)
+            if prepaid:
+                self.q(c,"UPDATE orders SET payment_status='PAID',payment_ref=?,paid_at=?,business_date=? WHERE id=?",("sim_"+ident(),now(),today(),request_id))
             self.q(c,"INSERT INTO order_allergies(order_id,allergies,comment) VALUES (?,?,?)",(request_id,allergies,comment))
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),request_id,"NEW",now()))
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
@@ -102,6 +129,8 @@ class DiningStore(Store):
             g=self._with_orders(c,g)
             if not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]): raise RuleError("Request the bill after all orders are served.")
             self.q(c,"UPDATE dining_groups SET status='BILL_REQUESTED',payment_method=? WHERE id=?",(method,g["id"]))
+            if g["balance_paise"]==0:
+                self._pay(c,self._group(c,tid,code,True),method)
 
     def _pay(self,c,g,method):
         if g["status"] in ("PAID","CLOSED") and g["payment_method"]==method: return
@@ -155,3 +184,11 @@ class DiningStore(Store):
             dest=STAGES[STAGES.index(expected)+1]
             self.q(c,"UPDATE orders SET status=? WHERE id=?",(dest,oid))
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,dest,now()))
+
+
+    def pending_summary(self,r):
+        """Current accepted but uncollected group orders, including earlier dates."""
+        with self.tx() as c:
+            rows=self.rows(c,"SELECT o.*,t.label,l.group_id FROM orders o JOIN dining_group_orders l ON l.order_id=o.id JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND o.payment_status='PENDING' AND o.status IN ('NEW','PREPARING','READY','SERVED') ORDER BY o.created_at,o.id",(r,))
+            for o in rows: o["items"]=self._order_items(c,o["id"])
+            return {"orders":len(rows),"groups":len({o["group_id"] for o in rows}),"balance":sum(o["total_paise"] for o in rows),"records":rows}

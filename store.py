@@ -355,3 +355,8 @@ class Store:
                 "revenue":sum(o["total_paise"] for o in orders),
                 "items":sum(dishes.values()),"dishes":dishes,"records":orders}
 
+
+
+    def is_group_order(self,order_id):
+        with self.tx() as c:
+            return bool(self.one(c,"SELECT order_id FROM dining_group_orders WHERE order_id=?",(order_id,)))

@@ -93,3 +93,19 @@ CREATE TABLE IF NOT EXISTS order_allergies (
  order_id TEXT PRIMARY KEY REFERENCES orders(id),
  allergies TEXT NOT NULL, comment TEXT NOT NULL, acknowledged_at TEXT
 );
+
+
+-- V2.6: record how each new group order was originally submitted.
+CREATE TABLE IF NOT EXISTS group_order_modes (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ prepaid INTEGER NOT NULL CHECK(prepaid IN (0,1))
+);
+
+CREATE TABLE IF NOT EXISTS display_counters (
+ restaurant_id TEXT NOT NULL REFERENCES restaurants(id), kind TEXT NOT NULL,
+ last_number INTEGER NOT NULL, PRIMARY KEY(restaurant_id,kind)
+);
+CREATE TABLE IF NOT EXISTS display_refs (
+ entity_id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ kind TEXT NOT NULL, number INTEGER NOT NULL, UNIQUE(restaurant_id,kind,number)
+);
