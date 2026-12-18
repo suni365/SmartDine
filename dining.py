@@ -162,11 +162,13 @@ class DiningStore(Store):
 
     def kitchen_orders(self,r):
         with self.tx() as c:
-            orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
+            orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,g.party_size AS group_party_size,oref.number AS order_number,gref.number AS group_number,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN dining_groups g ON g.id=l.group_id LEFT JOIN display_refs oref ON oref.entity_id=o.id AND oref.kind='O' LEFT JOIN display_refs gref ON gref.entity_id=g.id AND gref.kind='G' LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
             for o in orders:
                 self._order_label(o)
                 o["items"]=self._order_items(c,o["id"])
                 o["allergies"]=json.loads(o["allergies"] or "[]")
+                o["display_ref"]=f"O{o['order_number']:04d}" if o["order_number"] is not None else o["id"][:8].upper()
+                o["group_display_ref"]=(f"G{o['group_number']:04d}" if o["group_number"] is not None else o["group_id"][:8].upper()) if o["group_id"] else None
             return orders
 
     def acknowledge_allergy(self,r,oid):

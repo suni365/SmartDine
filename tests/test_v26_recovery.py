@@ -119,6 +119,46 @@ class Recovery(unittest.TestCase):
         self.assertTrue(st.has("warning","Nothing sent to kitchen"))
         self.assertEqual(self.current()["orders"],[])
         self.assertEqual(self.db.menu("r")[0]["stock"],self.m["stock"])
+    def test_kitchen_safe_controls_and_status_updates(self):
+        from store import STAGES
+        o=self.db.submit_group_order(self.tid,self.g["join_code"],self.cart,ident(),[ALLERGENS[1]],"Check with guest",{self.m["id"]:["mild","dry"]})
+        class KitchenUI(Recorder):
+            def columns(self,n): return [self]*n
+            def toggle(self,label,*,key,**kwargs): return self.session_state.get(key,kwargs.get("value",False))
+        st=KitchenUI()
+        st.session_state["kitchen_auto_refresh"]=False
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"app.py").read_text())
+        wanted={"kitchen","kitchen_queue","kitchen_action"}
+        ctx={"st":st,"db":self.db,"rid":"r","STAGES":STAGES,"html":html,"RuleError":RuleError,
+             "staff_service_panel":lambda:None,"kpi":lambda *a:None,"order_badge":lambda o:None,
+             "status_badge":lambda *a:None,"details":lambda o:st.write(o["items"])}
+        exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in wanted],type_ignores=[]),"app.py","exec"),ctx)
+        ctx["kitchen"]()
+        self.assertIsNone(st.intervals["kitchen_queue"][0])
+        self.assertTrue(st.has("markdown","G0001 · 4 guests"))
+        self.assertTrue(st.has("write",self.m["name"]))
+        self.assertTrue(st.has("write","mild"))
+        def control(label):
+            return next(kw for name,args,kw in reversed(st.events) if name=="button" and args==(label,))
+        def click(label):
+            kw=control(label)
+            self.assertFalse(kw.get("disabled",False))
+            kw["on_click"](*kw["args"])
+            st.events.clear()
+            st.intervals["kitchen_queue"][1]()
+        self.assertTrue(control("Start preparing")["disabled"])
+        click("Acknowledge and check with guest")
+        self.assertTrue(st.has("success","Allergy warning acknowledged"))
+        click("Start preparing")
+        self.assertEqual(self.current()["orders"][0]["status"],"PREPARING")
+        click("Mark ready")
+        self.assertEqual(self.current()["orders"][0]["status"],"READY")
+        click("Mark served")
+        self.assertEqual(self.current()["orders"][0]["status"],"SERVED")
+        self.assertEqual(self.db.kitchen_orders("r"),[])
+        st.session_state["kitchen_auto_refresh"]=True
+        ctx["kitchen"]()
+        self.assertEqual(st.intervals["kitchen_queue"][0],"10s")
     def test_group_pdf(self):
         o=self.submit(True); self.serve(o)
         self.db.request_bill(self.tid,self.g["join_code"],"ONLINE_TEST")
