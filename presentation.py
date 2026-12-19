@@ -5,6 +5,8 @@ import math
 import struct
 import wave
 from PIL import Image, ImageOps, UnidentifiedImageError
+from pathlib import Path
+from functools import lru_cache
 from xml.sax.saxutils import escape
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -72,3 +74,34 @@ def receipt_pdf(order, restaurant):
     story += [table,Spacer(1,12),p("Total: "+money(order["total_paise"]),"Heading2"),p("Test reference: "+str(order.get("payment_ref") or "-")),p("SIMULATION ONLY — NOT A TAX INVOICE. No real money collected.")]
     doc.build(story)
     return buf.getvalue()
+
+
+DEMO_MENU_PHOTOS={
+    "paneer tikka":"paneer-tikka", "crispy gobi":"crispy-gobi",
+    "kerala chicken curry":"kerala-chicken-curry", "malabar biryani":"malabar-biryani",
+    "veg fried rice":"veg-fried-rice", "appam":"appam",
+    "fresh lime soda":"fresh-lime-soda", "chocolate brownie":"chocolate-brownie",
+}
+
+@lru_cache(maxsize=8)
+def _demo_photo(slug):
+    try:
+        return base64.b64encode((Path(__file__).parent/"assets"/"menu"/(slug+".jpg")).read_bytes()).decode("ascii")
+    except OSError:
+        return ""
+
+def menu_photo(item):
+    """Prefer stored, validated restaurant photo; otherwise local demo asset."""
+    uploaded=item.get("image_b64")
+    if uploaded:
+        try:
+            raw=base64.b64decode(uploaded,validate=True)
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.format=="JPEG":
+                    img.verify()
+                    return uploaded,False
+        except (ValueError,OSError,TypeError):
+            pass
+    slug=DEMO_MENU_PHOTOS.get(item["name"].strip().lower())
+    data=_demo_photo(slug) if slug else ""
+    return data,bool(data)

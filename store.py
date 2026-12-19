@@ -39,7 +39,12 @@ class Store:
                 raw.execute("BEGIN IMMEDIATE")
         try:
             if self.url:
+                # All reads that hydrate orders/items use one consistent snapshot.
+                if not write:
+                    raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 raw.execute("SET search_path TO smart_dine")
+            elif not write:
+                raw.execute("BEGIN")
             yield raw
             raw.commit()
         except Exception:
@@ -324,9 +329,9 @@ class Store:
             n=self.q(c,"UPDATE orders SET status=? WHERE restaurant_id=? AND id=? AND status=? AND payment_status='PAID'",(dest,r,oid,expected)).rowcount
             if n!=1: raise RuleError("Order was already updated or is unavailable.")
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,dest,now()))
-    def table_totals(self,r,day):
+    def table_totals(self,r,day,orders=None):
         result={}
-        for o in self.paid_orders(r,day):
+        for o in self.paid_orders(r,day) if orders is None else orders:
             entry=result.setdefault(o["table_id"],{"table":"Takeaway" if o["order_type"]=="TAKEAWAY" else o["label"],"order_type":o["order_type"],"orders":0,"total_paise":0,"items":0})
             entry["orders"]+=1
             entry["total_paise"]+=o["total_paise"]
