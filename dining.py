@@ -2,6 +2,7 @@
 import secrets
 import json
 from store import Store, RuleError, ident, token, now, today, STAGES
+from datetime import datetime, timezone
 
 ALLERGENS = ("Peanuts / tree nuts", "Milk / dairy", "Eggs", "Wheat / gluten", "Fish / shellfish")
 
@@ -56,7 +57,12 @@ class DiningStore(Store):
     def _with_orders(self,c,g):
         g["orders"]=self.rows(c,"SELECT o.* FROM orders o JOIN dining_group_orders l ON l.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
         for o in g["orders"]: o["items"]=self._order_items(c,o["id"])
+        for number,o in enumerate(g["orders"],1):
+            o["ticket_number"]=number
+        # Orders—not visits, guests, or line-item joins—are the monetary ledger.
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
+        g["collected_paise"]=sum(o["total_paise"] for o in g["orders"] if o["payment_status"]=="PAID")
+        g["pending_paise"]=sum(o["total_paise"] for o in g["orders"] if o["payment_status"]=="PENDING")
         return g
 
     def submit_group_order(self,tid,code,cart,request_id,allergies=(),comment="",instructions=None):
@@ -74,7 +80,9 @@ class DiningStore(Store):
             if prev:
                 saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
                 a=self.one(c,"SELECT allergies,comment FROM order_allergies WHERE order_id=?",(request_id,))
-                if prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment}: raise RuleError("Request already used for another order.")
+                saved_notes=self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=? ORDER BY item_id,portion",(request_id,))
+                requested_notes=[{"item_id":mid,"portion":n,"instruction":note.strip()} for mid,notes in sorted(instructions.items()) for n,note in enumerate(notes,1) if note.strip()]
+                if prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment} or saved_notes!=requested_notes: raise RuleError("Request already used for another order.")
                 return prev
             if g["status"]!="OPEN": raise RuleError("This group's bill is already requested or paid.")
             items=[]
@@ -83,7 +91,7 @@ class DiningStore(Store):
                 if not m or not self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=?",(qty,mid,g["restaurant_id"],qty)).rowcount: raise RuleError("Stock changed; update your order.")
                 items.append((mid,m["name"],qty,m["price_paise"]))
             total=sum(q*p for _,_,q,p in items)
-            self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','NEW',?)",(request_id,g["restaurant_id"],tid,token(),g["id"],g["party_size"],now(),total))
+            self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','NEW',?)",(request_id,g["restaurant_id"],tid,token(),g["id"],g["party_size"],datetime.now(timezone.utc).isoformat(timespec="microseconds"),total))
             for i in items: self.q(c,"INSERT INTO order_items VALUES (?,?,?,?,?)",(request_id,*i))
             for mid,notes in instructions.items():
                 for n,note in enumerate(notes,1):
@@ -126,10 +134,19 @@ class DiningStore(Store):
             if not g or (g["status"]!="PAID" and (g["status"]!="OPEN" or self.one(c,"SELECT order_id FROM dining_group_orders WHERE group_id=?",(gid,)))): raise RuleError("Only paid or empty open groups may be cleared.")
             self.q(c,"UPDATE dining_groups SET status='CLOSED' WHERE id=?",(gid,))
 
+    def _staff_groups(self,c,r,day):
+        groups=self.rows(c,"SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND (g.status<>'CLOSED' OR EXISTS (SELECT 1 FROM dining_group_orders l JOIN orders o ON o.id=l.order_id WHERE l.group_id=g.id AND o.payment_status='PAID' AND o.business_date=?)) ORDER BY g.created_at DESC,g.id",(r,day))
+        result=[]
+        for g in groups:
+            g=self._with_orders(c,g)
+            g["on_selected_date"]=any(o["payment_status"]=="PAID" and o["business_date"]==day for o in g["orders"])
+            if g["status"]!="CLOSED" or g["on_selected_date"]:
+                result.append(g)
+        return result
+
     def staff_groups(self,r,day=None):
         with self.tx() as c:
-            groups=self.rows(c,"SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND (g.status<>'CLOSED' OR g.paid_at IS NOT NULL) ORDER BY g.created_at DESC",(r,))
-            return [self._with_orders(c,g) for g in groups if g["status"]!="CLOSED" or (day and g["paid_at"] and self.one(c,"SELECT id FROM orders WHERE visit_id=? AND business_date=?",(g["id"],day)))]
+            return self._staff_groups(c,r,day)
 
     def report_activity(self,r,day):
         """A single snapshot: paid on selected business date plus all open receivables.
@@ -142,19 +159,23 @@ class DiningStore(Store):
             for o in records:
                 self._order_label(o)
                 o["items"]=self._order_items(c,o["id"])
+            groups=self._staff_groups(c,r,day)
         paid=[o for o in records if o["payment_status"]=="PAID"]
         pending=[o for o in records if o["payment_status"]=="PENDING"]
-        return {"paid":paid,"pending":pending,
+        return {"paid":paid,"pending":pending,"groups":groups,
                 "collected_paise":sum(o["total_paise"] for o in paid),
                 "pending_paise":sum(o["total_paise"] for o in pending)}
 
     def kitchen_orders(self,r):
         with self.tx() as c:
-            orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
+            orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at,o.id",(r,))
             for o in orders:
                 self._order_label(o)
                 o["items"]=self._order_items(c,o["id"])
                 o["allergies"]=json.loads(o["allergies"] or "[]")
+                if o["group_id"]:
+                    # Include served tickets in numbering, so the reference does not shift.
+                    o["ticket_number"]=self.one(c,"SELECT COUNT(*) AS n FROM orders x JOIN dining_group_orders l ON l.order_id=x.id WHERE l.group_id=? AND (x.created_at<? OR (x.created_at=? AND x.id<=?))",(o["group_id"],o["created_at"],o["created_at"],o["id"]))["n"]
             return orders
 
     def acknowledge_allergy(self,r,oid):

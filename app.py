@@ -1,12 +1,11 @@
 import base64
 import hmac
-import hashlib
 import html
 import io
 import os
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
-from urllib.parse import urlencode, quote, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 import pandas as pd
 import qrcode
 import streamlit as st
@@ -14,7 +13,7 @@ from streamlit.components.v1 import html as component_html
 from dining import DiningStore
 from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
-from presentation import encode_image, chime, receipt_pdf, instruction_groups
+from presentation import encode_image, chime, receipt_pdf, instruction_groups, menu_photo
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -403,40 +402,20 @@ def track(k, *, inline=False, show_return=True):
     else:
         st.fragment(panel,run_every="5s" if initial and initial["payment_status"]=="PAID" else None)()
 
-# Illustrative demo food photos; the restaurant should replace these with its own
-# actual plating photos before a live customer launch.
-DEMO_PHOTOS = {
-    "paneer tikka": ("Paneer_Tikka.jpg", "Charles Haynes", "by-sa/2.0"),
-    "crispy gobi": ("Gobi_65_(cauliflower_fry).jpg", "Alvinjesusyouth", "by-sa/4.0"),
-    "kerala chicken curry": ("Malabari_Chicken_Curry.jpg", "KoyeliC", "by-sa/4.0"),
-    "malabar biryani": ("Malabar_Chicken_Biryani_Kerala_Style.jpg", "Nita Abbey", "by-sa/4.0"),
-    "veg fried rice": ("Kerala_vegetable_fried_rice.jpg", "Ganesh Mohan T", "by-sa/4.0"),
-    "appam": ("Kerala_Appam.jpg", "Hshaji07", "by-sa/4.0"),
-    "fresh lime soda": ("Lemon_lime_soda.jpg", "Corn cheese", "by-sa/4.0"),
-    "chocolate brownie": ("Chocolate_brownie.jpg", "Kumano3", None),
-}
-
+# Restaurant uploads take precedence over bundled illustrative demo photos.
 def photo(m):
-    if m.get("image_b64"):
-        st.markdown(f'<img class="dish-photo" src="data:image/jpeg;base64,{html.escape(m["image_b64"],quote=True)}" alt="{html.escape(m["name"],quote=True)}">',unsafe_allow_html=True)
-        return
-    p=DEMO_PHOTOS.get(m["name"].strip().lower())
-    if p:
-        filename=p[0]
-        digest=hashlib.md5(filename.encode(),usedforsecurity=False).hexdigest()
-        encoded=quote(filename)
-        # Wikimedia thumbnail links keep the mobile menu lightweight.
-        url=f"https://upload.wikimedia.org/wikipedia/commons/thumb/{digest[0]}/{digest[:2]}/{encoded}/250px-{encoded}"
-        st.markdown(f'<img class="dish-photo" src="{url}" alt="Illustrative photo of {html.escape(m["name"],quote=True)}" loading="lazy">',unsafe_allow_html=True)
+    data,illustrative=menu_photo(m)
+    if data:
+        alt=("Illustrative demo photo of " if illustrative else "")+m["name"]
+        st.markdown(f'<img class="dish-photo" src="data:image/jpeg;base64,{data}" alt="{html.escape(alt,quote=True)}" loading="lazy">',unsafe_allow_html=True)
+        if illustrative:
+            st.caption("Illustrative demo photo")
     else:
-        st.markdown('<div class="dish-placeholder">🍽️</div>',unsafe_allow_html=True)
+        st.markdown('<div class="dish-placeholder" role="img" aria-label="No dish photo available">🍽️</div>',unsafe_allow_html=True)
+        st.caption("Photo not available")
 
 def photo_credits():
-    with st.expander("Illustrative food photo credits"):
-        for filename,author,license_id in DEMO_PHOTOS.values():
-            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
-            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
-
+    st.caption("Demo dish photos are illustrative AI-generated images. Restaurant-uploaded photos take precedence.")
 
 def set_quantity(item_id, key):
     qty=int(st.session_state[key])
@@ -734,6 +713,10 @@ def overview():
     kpi(cols[1],"Unpaid submitted orders",len(pending),"purple")
     st.caption("Collections use the selected business date; pending amounts are current outstanding balances across all dates. Refreshed every 5 seconds.")
     revenue_channels(paid)
+    st.subheader("Kitchen status · displayed orders")
+    stages=st.columns(4)
+    for col,stage,tone in zip(stages,STAGES,("blue","amber","green","purple")):
+        kpi(col,stage.title(),sum(o["status"]==stage for o in records),tone)
     dishes={}
     visits={}
     for o in records:
@@ -759,6 +742,14 @@ def overview():
         activity=[{"Table":o["label"],"Family / group":o["group_id"][:8].upper() if o.get("group_id") else "—","Order reference":o["id"][:8].upper(),"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Kitchen status":status_text(o),"Payment":"Collected" if o["payment_status"]=="PAID" else "Pending","Amount":money(o["total_paise"])} for o in records]
         report_table(activity)
         st.download_button("Download displayed order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
+        st.subheader("Order item details")
+        # Amount appears only once per line; order totals belong to the separate order table.
+        lines=[{"Table":o["label"],"Family / group":o["group_id"][:8].upper() if o.get("group_id") else "—",
+                "Order reference":o["id"][:8].upper(),"Dish":i["name"],"Quantity":i["qty"],
+                "Unit price":money(i["unit_paise"]),"Line amount":money(i["qty"]*i["unit_paise"]),
+                "Payment":"Collected" if o["payment_status"]=="PAID" else "Pending"} for o in records for i in o["items"]]
+        report_table(lines)
+        st.download_button("Download order item details",pd.DataFrame(lines).to_csv(index=False),file_name=f"order-items-{d}.csv",mime="text/csv")
     stock=db.menu(rid)
     low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
     st.subheader("Low-stock alerts")
@@ -855,7 +846,8 @@ def kitchen():
                 st.markdown(f'### {o["label"]} · Order #{o["id"][:8].upper()}')
                 status_badge(o["status"],o["order_type"]=="TAKEAWAY")
                 if o.get("group_id"):
-                    st.markdown(f'**Family / dining group #{o["group_id"][:8].upper()} · {o["party_size"]} guests**')
+                    st.markdown(f'**Family / dining group #{o["group_id"][:8].upper()} · {o["party_size"]} guests · Ticket {o["ticket_number"]}**')
+                    st.caption("Prepare this ticket independently of other tickets in the family.")
                     st.caption("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING")
                 else:
                     st.caption("PAID (TEST)")
@@ -889,21 +881,20 @@ def billing():
     cols=st.columns(2)
     kpi(cols[0],"Collected · selected date",money(report["collected_paise"]),"green")
     kpi(cols[1],"Pending collection · all open bills",money(report["pending_paise"]),"amber")
-    staff_bills(db,rid,day)
+    staff_bills(db,rid,day,report["groups"])
     revenue_channels(orders)
     if not orders: st.info("No paid test receipts yet.")
     else:
         st.markdown("### Table-wise and takeaway daily collections")
-        totals=db.table_totals(rid,day)
+        totals=db.table_totals(rid,day,orders=orders)
         table_data=pd.DataFrame([{"Table":x["table"],"Order type":channel_name(x["order_type"]),"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
         report_table(table_data)
         st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
         st.markdown("### Individual order receipts")
     restaurant_name=(db.branding(rid) or {"name":rname})["name"]
     st.write(restaurant_name)
-    grouped_visits={g["id"] for g in db.staff_groups(rid,day)}
     for o in orders:
-        if o["visit_id"] in grouped_visits: continue
+        if o.get("group_id"): continue
         with st.container(key="billing_order_"+o["id"]):
             with st.expander(f'{o["label"]} · #{o["id"][:8].upper()} · {money(o["total_paise"])}'):
                 order_badge(o)

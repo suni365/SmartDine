@@ -63,6 +63,7 @@ def customer_group(db,t,photo_renderer=None):
         draft=draft_root+request_id+"_"
         st.subheader("Choose your food")
         cart={}
+        instructions={}
         total=0
         for m in db.menu(t["restaurant_id"],available=True,photos=True):
             with st.container(border=True):
@@ -82,6 +83,8 @@ def customer_group(db,t,photo_renderer=None):
                     line=q*m["price_paise"]
                     total+=line
                     cols[0].caption(f"{q} × {amount(m['price_paise'])} = {amount(line)}")
+                    note=st.text_input("Cooking preference (optional)",max_chars=160,key=draft+"pref_"+m["id"],placeholder="Mild, dry, gravy, no sugar")
+                    instructions[m["id"]]=[note]*q
         st.metric("Current cart total",amount(total))
         st.markdown("**Food allergies / special requirements**")
         allergies=[a for a in ALLERGENS if st.checkbox(a,key=draft+"allergy_"+a)]
@@ -89,7 +92,7 @@ def customer_group(db,t,photo_renderer=None):
         st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
         if st.button("Send order directly to kitchen",type="primary",key=draft+"submit",disabled=not cart):
             try:
-                db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment)
+                db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment,instructions)
                 # The persisted order ID is the same ID as the submitted draft.
                 # Rotate all widget keys before showing the next empty cart.
                 st.session_state[draft_root+"generation"]=ident()
@@ -119,12 +122,12 @@ def group_live_panel(db,tid,code,prefix,initial_status):
     a,b=st.columns(2)
     a.metric("Group bill · submitted orders",amount(g["total_paise"]))
     b.metric("Orders",len(g["orders"]))
-    st.caption("This total includes each submitted order once. Your unsent cart is not included.")
+    st.caption("Includes all order subtotals below, once each. Excludes the unsent cart.")
     if not g["orders"]:
         st.info("Your submitted orders will appear here.")
     for o in g["orders"]:
         with st.container(border=True):
-            st.markdown(f"**Order #{o['id'][:8].upper()}**")
+            st.markdown(f"**Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()}**")
             status=o["status"]
             labels={"NEW":"New order · received","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
             st.markdown(f'<div class="sd-status sd-status-{status.lower()}">{html.escape(labels[status])}</div>',unsafe_allow_html=True)
@@ -155,21 +158,23 @@ def group_live_panel(db,tid,code,prefix,initial_status):
         st.success("Group bill marked paid.")
         st.download_button("Download group demo receipt",receipt(g),file_name="group-receipt.txt",key=prefix+"_receipt")
 
-def staff_bills(db,r,day):
-    st.subheader("Dining groups · bills and seat clearance")
-    for g in db.staff_groups(r,day):
+def staff_bills(db,r,day,groups=None):
+    st.subheader("Dining groups · consolidated bills and seat clearance")
+    for g in db.staff_groups(r,day) if groups is None else groups:
         with st.container(border=True):
             st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**")
-            st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()} · {amount(g['total_paise'])}")
+            st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()}")
+            if g["status"]=="PAID" and not g["on_selected_date"]:
+                st.caption("Paid on another business date — shown only for seat clearance, excluded from selected-date collections.")
             if not g["orders"]:
                 st.caption("No food ordered yet.")
             for o in g["orders"]:
-                st.markdown(f"**Order #{o['id'][:8].upper()} · {o['status'].title()}**")
+                st.markdown(f"**Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()} · {o['status'].title()}**")
                 for i in o["items"]:
                     st.write(f"{i['qty']} × {i['name']} @ {amount(i['unit_paise'])} = {amount(i['qty']*i['unit_paise'])}")
                 st.caption(f"Order subtotal: {amount(o['total_paise'])}")
             st.markdown(f"**Consolidated group total: {amount(g['total_paise'])}**")
-            st.caption("Collected" if g["status"] in ("PAID","CLOSED") else "Payment pending · not yet collected")
+            st.caption(f"Collected: {amount(g['collected_paise'])} · Outstanding: {amount(g['pending_paise'])} (subtotals included above)")
             if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
                 st.warning("💵 CASH COLLECTION REQUESTED")
                 if st.button("Confirm cash received (demo)",key="cash_"+g["id"]):
