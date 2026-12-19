@@ -131,6 +131,23 @@ class DiningStore(Store):
             groups=self.rows(c,"SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND (g.status<>'CLOSED' OR g.paid_at IS NOT NULL) ORDER BY g.created_at DESC",(r,))
             return [self._with_orders(c,g) for g in groups if g["status"]!="CLOSED" or (day and g["paid_at"] and self.one(c,"SELECT id FROM orders WHERE visit_id=? AND business_date=?",(g["id"],day)))]
 
+    def report_activity(self,r,day):
+        """A single snapshot: paid on selected business date plus all open receivables.
+
+        Unpaid legacy checkout drafts are excluded; only submitted dining group
+        orders are receivables. No mutation, migration, or historic rewrite.
+        """
+        with self.tx() as c:
+            records=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id WHERE o.restaurant_id=? AND ((o.payment_status='PAID' AND o.business_date=?) OR (o.payment_status='PENDING' AND l.group_id IS NOT NULL)) ORDER BY o.created_at,o.id",(r,day))
+            for o in records:
+                self._order_label(o)
+                o["items"]=self._order_items(c,o["id"])
+        paid=[o for o in records if o["payment_status"]=="PAID"]
+        pending=[o for o in records if o["payment_status"]=="PENDING"]
+        return {"paid":paid,"pending":pending,
+                "collected_paise":sum(o["total_paise"] for o in paid),
+                "pending_paise":sum(o["total_paise"] for o in pending)}
+
     def kitchen_orders(self,r):
         with self.tx() as c:
             orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))

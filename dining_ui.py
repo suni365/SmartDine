@@ -1,7 +1,8 @@
 """Streamlit development UI for dine-in groups."""
+import html
 import streamlit as st
 from dining import ALLERGENS
-from store import ident, RuleError
+from store import ident, RuleError, STAGES
 
 def amount(n): return f"₹{n/100:,.2f}"
 
@@ -11,13 +12,12 @@ def receipt(g):
         for i in o["items"]: lines.append(f"{i['qty']} × {i['name']} — {amount(i['qty']*i['unit_paise'])}")
     return "\n".join(lines+[f"TOTAL: {amount(g['total_paise'])}","DEMO ONLY — NOT A TAX INVOICE"])
 
-def customer_group(db,t):
+def customer_group(db,t,photo_renderer=None):
     tid=t["id"]
     prefix="group_"+tid
     codekey=prefix+"_code"
     st.subheader("🍽️ "+t["label"])
     st.caption("One bill per dining group. Share your private code only with people paying together.")
-    if st.button("Refresh orders",key=prefix+"_refresh"): st.rerun()
     if not st.session_state.get(codekey):
         s=db.seats(tid)
         st.metric("Available seats",max(0,s["capacity"]-s["occupied"]))
@@ -48,40 +48,94 @@ def customer_group(db,t):
         st.error(str(e))
         if st.button("Return to table"): st.session_state.pop(codekey,None);st.rerun()
         return
-    st.caption(f"Dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
+    st.markdown(f"### Family / dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
     with st.expander("Show private join code"):
         st.code(g["join_code"],language=None)
     if st.button("Leave this group on this phone",key=prefix+"_leave"):
         st.session_state.pop(codekey,None);st.rerun()
-    a,b=st.columns(2)
-    a.metric("Group bill",amount(g["total_paise"]))
-    b.metric("Orders",len(g["orders"]))
-    for o in g["orders"]:
-        with st.container(border=True):
-            st.write(f"Order #{o['id'][:8].upper()} · {o['status'].title()}")
-            for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
     if g["status"]=="OPEN":
-        with st.form(prefix+"_order_"+g["id"]):
-            st.subheader("Choose your food")
-            cart={};instructions={}
-            for m in db.menu(t["restaurant_id"],available=True):
+        # Interactive quantities are outside a form so the total updates immediately.
+        # The timed status fragment below never reruns this menu or its inputs.
+        # Bind every widget and submission to a single immutable draft generation.
+        # A late second tap on the old button cannot submit a new order.
+        draft_root=prefix+"_draft_"+g["id"]+"_"
+        request_id=st.session_state.setdefault(draft_root+"generation",ident())
+        draft=draft_root+request_id+"_"
+        st.subheader("Choose your food")
+        cart={}
+        total=0
+        for m in db.menu(t["restaurant_id"],available=True,photos=True):
+            with st.container(border=True):
+                if photo_renderer:
+                    with st.container():
+                        photo_renderer(m)
                 cols=st.columns([3,1])
-                cols[0].write(f"**{m['name']}** — {amount(m['price_paise'])}")
-                q=cols[1].number_input("Qty",0,min(100,m["stock"]),0,key=prefix+g["id"]+m["id"],label_visibility="collapsed")
-                if q: cart[m["id"]]=q
-            st.markdown("**Food allergies / special requirements**")
-            allergies=[a for a in ALLERGENS if st.checkbox(a,key=prefix+g["id"]+a)]
-            comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500)
-            st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
-            submit=st.form_submit_button("Send order directly to kitchen",type="primary")
-        if submit:
+                cols[0].markdown(f"**{m['name']}** — {amount(m['price_paise'])} each")
+                key=draft+"qty_"+m["id"]
+                maximum=min(100,m["stock"])
+                if st.session_state.get(key,0)>maximum:
+                    st.session_state[key]=maximum
+                    st.warning("Available quantity has changed.")
+                q=cols[1].number_input("Qty",0,maximum,key=key,label_visibility="collapsed")
+                if q:
+                    cart[m["id"]]=q
+                    line=q*m["price_paise"]
+                    total+=line
+                    cols[0].caption(f"{q} × {amount(m['price_paise'])} = {amount(line)}")
+        st.metric("Current cart total",amount(total))
+        st.markdown("**Food allergies / special requirements**")
+        allergies=[a for a in ALLERGENS if st.checkbox(a,key=draft+"allergy_"+a)]
+        comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500,key=draft+"comment")
+        st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
+        if st.button("Send order directly to kitchen",type="primary",key=draft+"submit",disabled=not cart):
             try:
-                db.submit_group_order(tid,g["join_code"],cart,st.session_state.setdefault(prefix+"_order_id",ident()),allergies,comment)
-                st.session_state.pop(prefix+"_order_id",None)
-                for key in list(st.session_state):
-                    if key.startswith(prefix+g["id"]): del st.session_state[key]
+                db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment)
+                # The persisted order ID is the same ID as the submitted draft.
+                # Rotate all widget keys before showing the next empty cart.
+                st.session_state[draft_root+"generation"]=ident()
+                st.session_state[prefix+"_sent"]=True
                 st.rerun()
             except RuleError as e: st.error(str(e))
+            except Exception: st.error("Could not confirm submission. Retry with the same order.")
+    group_live_panel(db,tid,g["join_code"],prefix,g["status"])
+
+
+@st.fragment(run_every="5s")
+def group_live_panel(db,tid,code,prefix,initial_status):
+    """Independent refresh: fetch order and billing state without disturbing the cart."""
+    st.subheader("Your live orders & group bill")
+    try:
+        g=db.group(tid,code)
+    except RuleError as e:
+        st.error(str(e))
+        return
+    except Exception:
+        st.warning("Could not refresh orders. Retrying in 5 seconds.")
+        return
+    if g["status"]!=initial_status:
+        st.rerun()
+    if st.session_state.pop(prefix+"_sent",False):
+        st.success("Order received and sent to the kitchen.")
+    a,b=st.columns(2)
+    a.metric("Group bill · submitted orders",amount(g["total_paise"]))
+    b.metric("Orders",len(g["orders"]))
+    st.caption("This total includes each submitted order once. Your unsent cart is not included.")
+    if not g["orders"]:
+        st.info("Your submitted orders will appear here.")
+    for o in g["orders"]:
+        with st.container(border=True):
+            st.markdown(f"**Order #{o['id'][:8].upper()}**")
+            status=o["status"]
+            labels={"NEW":"New order · received","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
+            st.markdown(f'<div class="sd-status sd-status-{status.lower()}">{html.escape(labels[status])}</div>',unsafe_allow_html=True)
+            st.progress((STAGES.index(status)+1)/len(STAGES),text=labels[status])
+            for i in o["items"]:
+                st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+            st.markdown(f"**Order subtotal (included in group bill): {amount(o['total_paise'])}**")
+    st.caption("Live kitchen status refreshes every 5 seconds.")
+    if st.button("Refresh orders now",key=prefix+"_refresh"):
+        st.rerun()
+    if g["status"]=="OPEN":
         st.subheader("Pay after dining")
         method=st.radio("Payment method",["Cash","Online (test only)"],horizontal=True,key=prefix+"_method")
         if st.button("Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
@@ -107,17 +161,26 @@ def staff_bills(db,r,day):
         with st.container(border=True):
             st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**")
             st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()} · {amount(g['total_paise'])}")
+            if not g["orders"]:
+                st.caption("No food ordered yet.")
+            for o in g["orders"]:
+                st.markdown(f"**Order #{o['id'][:8].upper()} · {o['status'].title()}**")
+                for i in o["items"]:
+                    st.write(f"{i['qty']} × {i['name']} @ {amount(i['unit_paise'])} = {amount(i['qty']*i['unit_paise'])}")
+                st.caption(f"Order subtotal: {amount(o['total_paise'])}")
+            st.markdown(f"**Consolidated group total: {amount(g['total_paise'])}**")
+            st.caption("Collected" if g["status"] in ("PAID","CLOSED") else "Payment pending · not yet collected")
             if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
                 st.warning("💵 CASH COLLECTION REQUESTED")
                 if st.button("Confirm cash received (demo)",key="cash_"+g["id"]):
-                    try: db.confirm_cash(r,g["id"]);st.rerun(scope="fragment")
+                    try: db.confirm_cash(r,g["id"]);st.rerun()
                     except RuleError as e: st.error(str(e))
             elif g["status"]=="BILL_REQUESTED": st.info("Awaiting online test payment")
             if g["status"] in ("PAID","CLOSED"):
                 st.download_button("Group demo receipt",receipt(g),file_name="group-"+g["id"][:8]+".txt",key="gr_"+g["id"])
             if g["status"]=="PAID" or (g["status"]=="OPEN" and not g["orders"]):
                 if st.button("Clear seats after guests leave" if g["status"]=="PAID" else "Cancel empty group and release seats",key="clear_"+g["id"]):
-                    try: db.close_group(r,g["id"]);st.rerun(scope="fragment")
+                    try: db.close_group(r,g["id"]);st.rerun()
                     except RuleError as e: st.error(str(e))
 
 def seat_settings(db,r,t):

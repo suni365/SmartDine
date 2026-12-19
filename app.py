@@ -431,6 +431,13 @@ def photo(m):
     else:
         st.markdown('<div class="dish-placeholder">🍽️</div>',unsafe_allow_html=True)
 
+def photo_credits():
+    with st.expander("Illustrative food photo credits"):
+        for filename,author,license_id in DEMO_PHOTOS.values():
+            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
+            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
+
+
 def set_quantity(item_id, key):
     qty=int(st.session_state[key])
     if qty:
@@ -510,9 +517,12 @@ def customer(t):
     takeaway=t.get("order_type")=="TAKEAWAY"
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
-    if not takeaway:
+    # Ordinary table scans use dining groups. Keep existing private legacy
+    # tracking URLs working, including those with both table and order parameters.
+    if not takeaway and not st.query_params.get("order"):
         customer_service_bell(t["token"])
-        customer_group(db,t)
+        customer_group(db,t,photo_renderer=photo)
+        photo_credits()
         return
     install_checkout_guard()
     if takeaway:
@@ -681,10 +691,7 @@ def customer(t):
     previous_orders_live()
     if not cart and st.button("Start a new pickup order" if takeaway else "Start a new dining visit"):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
-    with st.expander("Illustrative food photo credits"):
-        for filename,author,license_id in DEMO_PHOTOS.values():
-            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
-            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
+    photo_credits()
 
 def staff_login():
     hero("Restaurant command centre.","Operations, insights and service in sync.")
@@ -716,33 +723,42 @@ def overview():
     staff_service_panel()
     st.subheader("Daily performance")
     d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
-    s=db.stats(rid,d)
+    report=db.report_activity(rid,d)
+    paid,pending=report["paid"],report["pending"]
+    records=paid+pending
     cols=st.columns(2)
-    kpi(cols[0],"Test revenue",money(s["revenue"]),"teal")
-    kpi(cols[1],"Paid orders",s["orders"],"blue")
+    kpi(cols[0],"Collected · selected date",money(report["collected_paise"]),"green")
+    kpi(cols[1],"Pending collection · all open bills",money(report["pending_paise"]),"amber")
     cols=st.columns(2)
-    kpi(cols[0],"Guests (estimated)",s["customers"],"purple")
-    kpi(cols[1],"Items ordered",s["items"],"amber")
-    st.caption(f'{s["visits"]} paid visits · Includes one estimated guest per takeaway visit · refreshed every 5 seconds')
-    revenue_channels(s["records"])
-    if s["dishes"]:
-        data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
-        st.subheader("Popular dishes")
+    kpi(cols[0],"Paid orders · selected date",len(paid),"blue")
+    kpi(cols[1],"Unpaid submitted orders",len(pending),"purple")
+    st.caption("Collections use the selected business date; pending amounts are current outstanding balances across all dates. Refreshed every 5 seconds.")
+    revenue_channels(paid)
+    dishes={}
+    visits={}
+    for o in records:
+        visits[o["visit_id"]]=max(visits.get(o["visit_id"],0),o["party_size"])
+        for i in o["items"]:
+            dishes[i["name"]]=dishes.get(i["name"],0)+i["qty"]
+    cols=st.columns(2)
+    kpi(cols[0],"Guests in displayed orders (estimated)",sum(visits.values()),"purple")
+    kpi(cols[1],"Items in displayed orders",sum(dishes.values()),"teal")
+    if dishes:
+        data=pd.DataFrame(sorted(dishes.items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
+        st.subheader("Popular dishes · displayed orders")
         st.bar_chart(data,x="Dish",y="Quantity",color="#087F70")
         report_table(data)
-    else: st.info("No paid test orders for this date yet.")
-    st.subheader("Seven-day sales trend")
+    else: st.info("No submitted or paid orders in this view yet.")
+    st.subheader("Seven-day collected sales trend")
     trend=db.revenue_trend(rid,d,7)
     st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)",color="#2455B5")
-    if s["orders"]:
-        c=st.columns(2)
-        kpi(c[0],"Average test order",money(round(s["revenue"]/s["orders"])),"navy")
-        kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
-    st.subheader("Order activity")
-    if s["records"]:
-        activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
+    if paid:
+        kpi(st,"Average paid order",money(round(report["collected_paise"]/len(paid))),"navy")
+    st.subheader("Order activity · paid and pending")
+    if records:
+        activity=[{"Table":o["label"],"Family / group":o["group_id"][:8].upper() if o.get("group_id") else "—","Order reference":o["id"][:8].upper(),"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Kitchen status":status_text(o),"Payment":"Collected" if o["payment_status"]=="PAID" else "Pending","Amount":money(o["total_paise"])} for o in records]
         report_table(activity)
-        st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
+        st.download_button("Download displayed order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
     stock=db.menu(rid)
     low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
     st.subheader("Low-stock alerts")
@@ -789,11 +805,29 @@ def service_page():
     st.subheader("Customer assistance")
     staff_service_panel()
 
+def kitchen_action(oid, expected, acknowledge=False):
+    """Run the click against the displayed state before the queue is fetched again."""
+    try:
+        if acknowledge:
+            db.acknowledge_allergy(rid,oid)
+            message="Special requirements acknowledged. Confirm with the guest."
+        else:
+            db.advance(rid,oid,expected)
+            message="Order #"+oid[:8].upper()+" updated to "+STAGES[STAGES.index(expected)+1].title()+"."
+        st.session_state["kitchen_feedback"]=(True,message)
+    except RuleError as exc:
+        st.session_state["kitchen_feedback"]=(False,str(exc))
+    except Exception:
+        st.session_state["kitchen_feedback"]=(False,"Could not update the order. Check its current status and retry.")
+
 @st.fragment(run_every="5s")
 def kitchen():
     staff_service_panel()
     st.subheader("Kitchen live queue")
     st.caption("Dine-in group orders arrive immediately; takeaway orders arrive after test payment. Auto-refresh every 5 seconds.")
+    feedback=st.session_state.pop("kitchen_feedback",None)
+    if feedback:
+        (st.success if feedback[0] else st.error)(feedback[1])
     orders=db.kitchen_orders(rid)
     sound=st.toggle("Enable new-order sound",key="kitchen_sound")
     test=st.button("Test sound",key="test_sound") if sound else False
@@ -809,38 +843,53 @@ def kitchen():
     c=st.columns(3)
     for col,status,tone in zip(c,STAGES[:3],("blue","amber","green")): kpi(col,status.title(),sum(o["status"]==status for o in orders),tone)
     if not orders: st.info("No active orders. New orders will appear automatically.")
-    for o in sorted(orders,key=lambda x:x["created_at"]):
-        with st.container(border=True):
-            order_badge(o)
-            st.markdown(f'### Order #{o["id"][:8].upper()}')
-            status_badge(o["status"],o["order_type"]=="TAKEAWAY")
-            if o.get("group_id"):
-                st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
-            else: st.caption("PAID (TEST)")
-            if o.get("allergies") or o.get("comment"):
-                st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
-                st.write(o.get("comment",""))
-                if not o["acknowledged_at"]:
-                    if st.button("Acknowledge and check with guest",key="allergy_"+o["id"]):
-                        try: db.acknowledge_allergy(rid,o["id"]);st.rerun(scope="fragment")
-                        except Exception as e: fail(e)
-                    continue
-                st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
-            details(o)
-            next_status=STAGES[STAGES.index(o["status"])+1]
-            with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
-                if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
-                    try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
-                    except Exception as e: fail(e)
+    st.caption("Oldest order first within each stage. Match the table, family and order reference before acting.")
+    for stage,heading in zip(STAGES[:3],("🔵 New orders — waiting","🟠 Preparing — in progress","🟢 Ready — waiting for service")):
+        queue=sorted((o for o in orders if o["status"]==stage),key=lambda x:(x["created_at"],x["id"]))
+        st.subheader(f"{heading} ({len(queue)})")
+        if not queue:
+            st.caption("No orders in this stage.")
+        for o in queue:
+            with st.container(border=True):
+                order_badge(o)
+                st.markdown(f'### {o["label"]} · Order #{o["id"][:8].upper()}')
+                status_badge(o["status"],o["order_type"]=="TAKEAWAY")
+                if o.get("group_id"):
+                    st.markdown(f'**Family / dining group #{o["group_id"][:8].upper()} · {o["party_size"]} guests**')
+                    st.caption("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING")
+                else:
+                    st.caption("PAID (TEST)")
+                # Always show the food, even when the safety acknowledgement is pending.
+                details(o)
+                warning=bool(o.get("allergies") or o.get("comment"))
+                blocked=warning and not o["acknowledged_at"]
+                if warning:
+                    st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
+                    if o.get("comment"):
+                        st.write(o["comment"])
+                    if blocked:
+                        st.warning("Check the requirements with the guest and acknowledge before preparing.")
+                        st.button("Acknowledge and check with guest",key="allergy_"+o["id"],
+                                  on_click=kitchen_action,args=(o["id"],o["status"],True))
+                    else:
+                        st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
+                next_status=STAGES[STAGES.index(o["status"])+1]
+                with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
+                    st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status]+f' · #{o["id"][:8].upper()}', 
+                              key="advance_"+o["id"]+"_"+o["status"],type="primary",
+                              disabled=blocked,on_click=kitchen_action,args=(o["id"],o["status"]))
 
 @st.fragment(run_every="5s")
 def billing():
     staff_service_panel()
     st.subheader("Billing & payment records")
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
+    report=db.report_activity(rid,day)
+    orders=report["paid"]
+    cols=st.columns(2)
+    kpi(cols[0],"Collected · selected date",money(report["collected_paise"]),"green")
+    kpi(cols[1],"Pending collection · all open bills",money(report["pending_paise"]),"amber")
     staff_bills(db,rid,day)
-    orders=db.paid_orders(rid,day)
-    kpi(st,"Total simulated collections",money(sum(o["total_paise"] for o in orders)),"teal")
     revenue_channels(orders)
     if not orders: st.info("No paid test receipts yet.")
     else:
