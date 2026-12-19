@@ -510,7 +510,9 @@ def customer(t):
     takeaway=t.get("order_type")=="TAKEAWAY"
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
-    if not takeaway:
+    # Ordinary table scans use dining groups. Keep existing private legacy
+    # tracking URLs working, including those with both table and order parameters.
+    if not takeaway and not st.query_params.get("order"):
         customer_service_bell(t["token"])
         customer_group(db,t)
         return
@@ -789,11 +791,29 @@ def service_page():
     st.subheader("Customer assistance")
     staff_service_panel()
 
+def kitchen_action(oid, expected, acknowledge=False):
+    """Run the click against the displayed state before the queue is fetched again."""
+    try:
+        if acknowledge:
+            db.acknowledge_allergy(rid,oid)
+            message="Special requirements acknowledged. Confirm with the guest."
+        else:
+            db.advance(rid,oid,expected)
+            message="Order #"+oid[:8].upper()+" updated to "+STAGES[STAGES.index(expected)+1].title()+"."
+        st.session_state["kitchen_feedback"]=(True,message)
+    except RuleError as exc:
+        st.session_state["kitchen_feedback"]=(False,str(exc))
+    except Exception:
+        st.session_state["kitchen_feedback"]=(False,"Could not update the order. Check its current status and retry.")
+
 @st.fragment(run_every="5s")
 def kitchen():
     staff_service_panel()
     st.subheader("Kitchen live queue")
     st.caption("Dine-in group orders arrive immediately; takeaway orders arrive after test payment. Auto-refresh every 5 seconds.")
+    feedback=st.session_state.pop("kitchen_feedback",None)
+    if feedback:
+        (st.success if feedback[0] else st.error)(feedback[1])
     orders=db.kitchen_orders(rid)
     sound=st.toggle("Enable new-order sound",key="kitchen_sound")
     test=st.button("Test sound",key="test_sound") if sound else False
@@ -815,23 +835,29 @@ def kitchen():
             st.markdown(f'### Order #{o["id"][:8].upper()}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
             if o.get("group_id"):
-                st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
-            else: st.caption("PAID (TEST)")
-            if o.get("allergies") or o.get("comment"):
-                st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
-                st.write(o.get("comment",""))
-                if not o["acknowledged_at"]:
-                    if st.button("Acknowledge and check with guest",key="allergy_"+o["id"]):
-                        try: db.acknowledge_allergy(rid,o["id"]);st.rerun(scope="fragment")
-                        except Exception as e: fail(e)
-                    continue
-                st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
+                st.markdown(f'**Family / dining group #{o["group_id"][:8].upper()} · {o["party_size"]} guests**')
+                st.caption("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING")
+            else:
+                st.caption("PAID (TEST)")
+            # Always show the food, even when the safety acknowledgement is pending.
             details(o)
+            warning=bool(o.get("allergies") or o.get("comment"))
+            blocked=warning and not o["acknowledged_at"]
+            if warning:
+                st.error("⚠ FOOD ALLERGY / SPECIAL REQUIREMENTS: "+", ".join(o.get("allergies",[])))
+                if o.get("comment"):
+                    st.write(o["comment"])
+                if blocked:
+                    st.warning("Check the requirements with the guest and acknowledge before preparing.")
+                    st.button("Acknowledge and check with guest",key="allergy_"+o["id"],
+                              on_click=kitchen_action,args=(o["id"],o["status"],True))
+                else:
+                    st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
             next_status=STAGES[STAGES.index(o["status"])+1]
             with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
-                if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
-                    try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
-                    except Exception as e: fail(e)
+                st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status],
+                          key="advance_"+o["id"]+"_"+o["status"],type="primary",
+                          disabled=blocked,on_click=kitchen_action,args=(o["id"],o["status"]))
 
 @st.fragment(run_every="5s")
 def billing():
