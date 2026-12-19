@@ -158,11 +158,27 @@ seat capacity, then open its QR menu on two separate browser sessions.
 Create a group, copy the private join code to a family member's session, and
 create a second independent group from another session at the same table.
 Submit orders; use Kitchen (`kitchen-demo`) to acknowledge any allergy note
-and advance orders to Served. Return to the customer screen and refresh;
+and advance orders to Served. Keep the customer screen open; its order panel
+at the bottom refreshes independently every five seconds.
 request a cash bill or simulate online payment. Billing (`billing-demo`) can
 confirm cash and clear seats once guests leave. The owner revenue report only
 includes paid orders. No real money is collected. Takeaway maintains its
-existing simulated advance-payment path. Customer status is refreshed manually.
+existing simulated advance-payment path.
+
+## Dining recovery verification
+Run both suites from the project folder:
+```bash
+python -m unittest -v test_dining.py
+python -m unittest discover -s tests -v
+```
+Kitchen orders show the items and family number even while special requirements
+await acknowledgement. The status action remains disabled until staff acknowledge
+and check with the guest. The status action then advances one step only.
+The customer cart total updates interactively, and the bottom live panel polls
+without rerunning the menu. Existing private legacy tracking URLs still work.
+Use a separate staging database or the local demo for two-device testing; verify
+status propagation, shared-table isolation and consolidated cash/online test
+billing before merging or deploying. No schema changes are needed.
 This is a simplified dining-group menu, not a complete mobile UX regression
 test; browser testing, PostgreSQL integration testing, tax invoicing, real
 payment integration, and restaurant operational/security validation remain
