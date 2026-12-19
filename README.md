@@ -161,8 +161,8 @@ Submit orders; use Kitchen (`kitchen-demo`) to acknowledge any allergy note
 and advance orders to Served. Keep the customer screen open; its order panel
 at the bottom refreshes independently every five seconds.
 request a cash bill or simulate online payment. Billing (`billing-demo`) can
-confirm cash and clear seats once guests leave. The owner revenue report only
-includes paid orders. No real money is collected. Takeaway maintains its
+confirm cash and clear seats once guests leave. The owner dashboard separately shows collected revenue for the selected date
+and current pending group bills across all dates. No real money is collected. Takeaway maintains its
 existing simulated advance-payment path.
 
 ## Dining recovery verification
@@ -183,3 +183,17 @@ This is a simplified dining-group menu, not a complete mobile UX regression
 test; browser testing, PostgreSQL integration testing, tax invoicing, real
 payment integration, and restaurant operational/security validation remain
 necessary. No allergen-free preparation is guaranteed.
+
+## V2.6 follow-up (staging)
+- Each cart has a persistent request ID and generation-specific widgets; a repeat
+  submission of the same request cannot create a second order. An intentional
+  new order uses a new draft. Existing submitted orders are never deleted.
+- Dining menus reuse the existing uploaded/illustrative photo renderer and credits.
+- The kitchen queue is grouped by status and sorted oldest-first in each stage;
+  every action identifies the specific order reference.
+- Billing displays individual items inside each consolidated family bill.
+- The owner dashboard separates collected amounts on the selected business date
+  from all current unpaid submitted group orders, excluding unpaid takeaway drafts.
+  Pending balances are not collected revenue.
+- Test the updated staging app with a fresh family group; old submitted orders
+  remain in the database. Validate remote photo loading and actual mobile taps.

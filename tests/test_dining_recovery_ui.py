@@ -101,15 +101,31 @@ class DiningRecoveryUI(unittest.TestCase):
                                                 {self.item["id"]:1},ident())
         app=self.customer()
         prefix="group_"+self.table["id"]
-        draft=prefix+"_draft_"+self.group["id"]+"_"
+        draft_root=prefix+"_draft_"+self.group["id"]+"_"
+        draft=draft_root+app.session_state[draft_root+"generation"]+"_"
         qty_key=draft+"qty_"+self.item["id"]
         app.number_input(key=qty_key).set_value(2).run()
         self.assert_clean(app)
         self.assertTrue(any(m.label=="Current cart total" and m.value==f"₹{2*self.item['price_paise']/100:,.2f}" for m in app.metric))
-        app.button(key=draft+"submit").click().run()
+        old_button=app.button(key=draft+"submit")
+        old_button.click().run()
         self.assert_clean(app)
-        order=self.db.group(self.table["id"],self.group["join_code"])["orders"][0]
+        g=self.db.group(self.table["id"],self.group["join_code"])
+        order=g["orders"][0]
+        self.assertEqual(g["total_paise"],2*self.item["price_paise"])
+        self.assertEqual(len(g["orders"]),1)
+        self.assertEqual(order["id"],draft[len(draft_root):-1])
+        next_draft=draft_root+app.session_state[draft_root+"generation"]+"_"
+        self.assertNotEqual(next_draft,draft)
+        qty_key=next_draft+"qty_"+self.item["id"]
         self.assertEqual(app.number_input(key=qty_key).value,0)
+        self.assertNotIn(draft+"submit",[b.key for b in app.button])
+        # Replaying the original request ID is idempotent, including stock.
+        self.db.submit_group_order(self.table["id"],self.group["join_code"],{self.item["id"]:2},order["id"])
+        self.assertEqual(len(self.db.group(self.table["id"],self.group["join_code"])["orders"]),1)
+        app.run()
+        self.assertTrue(any(m.label=="Group bill · submitted orders" and m.value==f"₹{2*self.item['price_paise']/100:,.2f}" for m in app.metric))
+        self.assertTrue(any("class=\"dish-photo\"" in m.value for m in app.markdown))
         self.assertIn("New order · received"," ".join(x.value for x in app.markdown))
         self.assertNotIn(other_order["id"][:8].upper()," ".join(x.value for x in app.markdown))
         headings=[x.value for x in app.subheader]
@@ -166,6 +182,53 @@ class DiningRecoveryUI(unittest.TestCase):
         # Pending bill is enabled immediately after the last order is served.
         self.assertTrue(any(n=="button" and a[0]=="Request final group bill" and not k["disabled"]
                             for n,a,k in recorder.events))
+
+
+    def test_dashboard_and_billing_show_pending_then_collected_exactly_once(self):
+        order=self.order()
+        second=self.order()
+        total=4*self.item["price_paise"]
+        report=self.db.report_activity(self.r,today())
+        self.assertEqual(report["pending_paise"],total)
+        self.assertEqual(report["collected_paise"],0)
+        self.assertEqual(len(report["pending"]),2)
+        owner=self.staff("Owner")
+        billing=self.staff("Billing")
+        for app in (owner,billing):
+            page=" ".join(x.value for x in app.markdown)
+            self.assertIn("Pending collection",page)
+            self.assertIn(f"₹{total/100:,.2f}",page)
+            self.assertIn(self.item["name"],page)
+            self.assertIn(order["id"][:8].upper(),page)
+            self.assertIn(second["id"][:8].upper(),page)
+        for o in (order,second):
+            for status in STAGES[:-1]:
+                self.db.advance(self.r,o["id"],status)
+        self.db.request_bill(self.table["id"],self.group["join_code"],"CASH")
+        billing.run()
+        self.assert_clean(billing)
+        billing.button(key="cash_"+self.group["id"]).click().run()
+        self.assert_clean(billing)
+        report=self.db.report_activity(self.r,today())
+        self.assertEqual(report["pending_paise"],0)
+        self.assertEqual(report["collected_paise"],total)
+        self.assertEqual(len(report["paid"]),2)
+        self.assertEqual(len({o["id"] for o in report["paid"]}),2)
+        owner.run()
+        self.assert_clean(owner)
+        self.assertIn(f"₹{total/100:,.2f}"," ".join(x.value for x in owner.markdown))
+
+    def test_kitchen_distinguishes_three_orders(self):
+        a,b,c=self.order(),self.order(),self.order()
+        app=self.staff()
+        app.button(key="advance_"+b["id"]+"_NEW").click().run()
+        self.assert_clean(app)
+        self.assertEqual(self.db.order(b["tracking_token"])["status"],"PREPARING")
+        self.assertEqual(self.db.order(a["tracking_token"])["status"],"NEW")
+        self.assertEqual(self.db.order(c["tracking_token"])["status"],"NEW")
+        self.assertIn(b["id"][:8].upper(),app.button(key="advance_"+b["id"]+"_PREPARING").label)
+        self.assertIn(a["id"][:8].upper(),app.button(key="advance_"+a["id"]+"_NEW").label)
+        self.assertTrue(any("Preparing — in progress (1)" in x.value for x in app.subheader))
 
 
 if __name__=="__main__":
