@@ -1,5 +1,6 @@
 """Streamlit development UI for dine-in groups."""
 import html
+import re
 import streamlit as st
 from dining import ALLERGENS
 from store import ident, RuleError, STAGES
@@ -9,6 +10,7 @@ def amount(n): return f"₹{n/100:,.2f}"
 def receipt(g):
     lines=["SMARTDINE — DEMO GROUP RECEIPT",f"Group {g['id'][:8].upper()}",f"Payment method: {g['payment_method']}",""]
     for o in g["orders"]:
+        lines.append(f"{o['label']} · Ticket {o['ticket_number']}")
         for i in o["items"]: lines.append(f"{i['qty']} × {i['name']} — {amount(i['qty']*i['unit_paise'])}")
     return "\n".join(lines+[f"TOTAL: {amount(g['total_paise'])}","DEMO ONLY — NOT A TAX INVOICE"])
 
@@ -17,13 +19,16 @@ def customer_group(db,t,photo_renderer=None):
     prefix="group_"+tid
     codekey=prefix+"_code"
     st.subheader("🍽️ "+t["label"])
-    st.caption("One bill per dining group. Share your private code only with people paying together.")
+    st.caption("One bill per family, even across tables. Share the family code only with people paying together.")
     if not st.session_state.get(codekey):
+        if st.session_state.get(prefix+"_join_request"):
+            waiting_to_join(db,tid,prefix,codekey)
+            return
         s=db.seats(tid)
         st.metric("Available seats",max(0,s["capacity"]-s["occupied"]))
         if not s["capacity"]: st.warning("Ask staff to configure table seating.")
         with st.form(prefix+"_create"):
-            party=st.number_input("Number of guests in your group",min_value=1,max_value=max(1,s["capacity"]),value=1)
+            party=st.number_input("Number of family guests at this table",min_value=1,max_value=max(1,s["capacity"]),value=1)
             create=st.form_submit_button("Start a new dining group",disabled=s["capacity"]<=s["occupied"])
         if create:
             try:
@@ -34,13 +39,20 @@ def customer_group(db,t,photo_renderer=None):
                 st.rerun()
             except RuleError as e: st.error(str(e))
         with st.form(prefix+"_join"):
-            code=st.text_input("Private group code",type="password")
-            join=st.form_submit_button("Join my family's group")
+            code=st.text_input("Family code (e.g. AB123)",max_chars=32)
+            party_at_table=st.number_input("Family guests at this table (including yourself)",min_value=1,max_value=max(1,s["capacity"]),value=1,key=prefix+"_join_party")
+            st.caption("Use the same family code from any table in this restaurant. If seats are already reserved, use the existing family guest count or fewer.")
+            join=st.form_submit_button("Request to join my family")
         if join:
             try:
-                g=db.group(tid,code)
-                if g["status"]=="CLOSED": raise RuleError("This group has already checked out.")
-                st.session_state[codekey]=g["join_code"];st.rerun()
+                # Compatibility with already-issued 16-character private codes.
+                if re.fullmatch(r"[A-Fa-f0-9]{16}",code.strip()):
+                    g=db.group(tid,code)
+                    if g["status"]!="OPEN": raise RuleError("This group is no longer accepting new members.")
+                    st.session_state[codekey]=g["join_code"]
+                else:
+                    st.session_state[prefix+"_join_request"]=db.request_join(tid,t["restaurant_id"],code,party_at_table)
+                st.rerun()
             except RuleError as e: st.error(str(e))
         return
     try: g=db.group(tid,st.session_state[codekey])
@@ -48,9 +60,14 @@ def customer_group(db,t,photo_renderer=None):
         st.error(str(e))
         if st.button("Return to table"): st.session_state.pop(codekey,None);st.rerun()
         return
-    st.markdown(f"### Family / dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
-    with st.expander("Show private join code"):
-        st.code(g["join_code"],language=None)
+    st.markdown(f"### Family / dining group #{g['id'][:8].upper()} · {g['total_guests']} guests")
+    st.caption("Family tables: "+", ".join(t["label"] for t in g["tables"]))
+    if g["status"]=="OPEN":
+        family_code=db.invite_code(tid,g["join_code"])
+        st.markdown("**Family code (share with your family)**")
+        st.code(family_code,language=None)
+        st.caption("Family members scan their own table QR, enter this code and wait for your approval.")
+        invitation_panel(db,tid,g["join_code"],prefix)
     if st.button("Leave this group on this phone",key=prefix+"_leave"):
         st.session_state.pop(codekey,None);st.rerun()
     if g["status"]=="OPEN":
@@ -103,6 +120,38 @@ def customer_group(db,t,photo_renderer=None):
     group_live_panel(db,tid,g["join_code"],prefix,g["status"])
 
 
+@st.fragment(run_every="3s")
+def waiting_to_join(db,tid,prefix,codekey):
+    request_id=st.session_state.get(prefix+"_join_request")
+    result=db.join_status(tid,request_id)
+    if result["status"]=="APPROVED":
+        st.session_state[codekey]=result["join_code"]
+        st.session_state.pop(prefix+"_join_request",None)
+        st.rerun()
+    elif result["status"]=="PENDING":
+        st.info("Waiting for a family member to approve your request on their phone.")
+    else:
+        st.warning("Join request expired or was declined. Ask your family for a new request.")
+    if st.button("Check approval / refresh",key=prefix+"_join_refresh"): st.rerun()
+    if st.button("Cancel request / back to table",key=prefix+"_join_back"):
+        db.cancel_join(tid,request_id)
+        st.session_state.pop(prefix+"_join_request",None)
+        st.rerun()
+
+@st.fragment(run_every="3s")
+def invitation_panel(db,tid,secret,prefix):
+    for j in db.pending_joins(tid,secret):
+        with st.container(border=True):
+            st.warning(f"Family join request · {j['label']} · {j['party_size']} guest(s)")
+            st.caption("Only approve a request from someone you know who will share your bill.")
+            a,b=st.columns(2)
+            if a.button("Approve",key=prefix+"_approve_"+j["id"]):
+                try: db.resolve_join(tid,secret,j["id"],True);st.rerun()
+                except RuleError as e: st.error(str(e))
+            if b.button("Decline",key=prefix+"_reject_"+j["id"]):
+                try: db.resolve_join(tid,secret,j["id"],False);st.rerun()
+                except RuleError as e: st.error(str(e))
+
 @st.fragment(run_every="5s")
 def group_live_panel(db,tid,code,prefix,initial_status):
     """Independent refresh: fetch order and billing state without disturbing the cart."""
@@ -127,7 +176,7 @@ def group_live_panel(db,tid,code,prefix,initial_status):
         st.info("Your submitted orders will appear here.")
     for o in g["orders"]:
         with st.container(border=True):
-            st.markdown(f"**Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()}**")
+            st.markdown(f"**{o['label']} · Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()}**")
             status=o["status"]
             labels={"NEW":"New order · received","PREPARING":"Preparing","READY":"Ready to serve","SERVED":"Served"}
             st.markdown(f'<div class="sd-status sd-status-{status.lower()}">{html.escape(labels[status])}</div>',unsafe_allow_html=True)
@@ -162,14 +211,15 @@ def staff_bills(db,r,day,groups=None):
     st.subheader("Dining groups · consolidated bills and seat clearance")
     for g in db.staff_groups(r,day) if groups is None else groups:
         with st.container(border=True):
-            st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**")
-            st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()}")
+            st.write(f"**{', '.join(t['label'] for t in g['tables'])} · Group #{g['id'][:8].upper()}**")
+            if g.get("short_code"): st.caption("Family code: "+g["short_code"])
+            st.write(f"{g['total_guests']} guests · {g['status'].replace('_',' ').title()}")
             if g["status"]=="PAID" and not g["on_selected_date"]:
                 st.caption("Paid on another business date — shown only for seat clearance, excluded from selected-date collections.")
             if not g["orders"]:
                 st.caption("No food ordered yet.")
             for o in g["orders"]:
-                st.markdown(f"**Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()} · {o['status'].title()}**")
+                st.markdown(f"**{o['label']} · Ticket {o['ticket_number']} · Order #{o['id'][:8].upper()} · {o['status'].title()}**")
                 for i in o["items"]:
                     st.write(f"{i['qty']} × {i['name']} @ {amount(i['unit_paise'])} = {amount(i['qty']*i['unit_paise'])}")
                 st.caption(f"Order subtotal: {amount(o['total_paise'])}")
