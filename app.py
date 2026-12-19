@@ -847,6 +847,7 @@ def kitchen():
                 status_badge(o["status"],o["order_type"]=="TAKEAWAY")
                 if o.get("group_id"):
                     st.markdown(f'**Family / dining group #{o["group_id"][:8].upper()} · {o["party_size"]} guests · Ticket {o["ticket_number"]}**')
+                    if o.get("short_code"): st.caption("Family code: "+o["short_code"])
                     st.caption("Prepare this ticket independently of other tickets in the family.")
                     st.caption("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING")
                 else:

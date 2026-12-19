@@ -230,6 +230,42 @@ class DiningRecoveryUI(unittest.TestCase):
         self.assertIn(a["id"][:8].upper(),app.button(key="advance_"+a["id"]+"_NEW").label)
         self.assertTrue(any("Preparing — in progress (1)" in x.value for x in app.subheader))
 
+    def test_short_code_cross_table_approval_on_two_customer_sessions(self):
+        other_table=self.db.tables(self.r)[1]
+        self.db.set_capacity(self.r,other_table["id"],4)
+        owner=self.customer()
+        short=self.db.invite_code(self.table["id"],self.group["join_code"])
+        self.assertTrue(any(x.value==short for x in owner.code))
+        friend=self.app()
+        friend.query_params["table"]=other_table["token"]
+        friend.run()
+        self.assert_clean(friend)
+        code_input=next(i for i in friend.text_input if i.label.startswith("Family code"))
+        code_input.set_value(short)
+        next(b for b in friend.button if b.label=="Request to join my family").click().run()
+        self.assert_clean(friend)
+        prefix="group_"+other_table["id"]
+        request_id=friend.session_state[prefix+"_join_request"]
+        self.assertTrue(any("Waiting for a family member" in x.value for x in friend.info))
+        owner.run()
+        self.assert_clean(owner)
+        owner.button(key="group_"+self.table["id"]+"_approve_"+request_id).click().run()
+        self.assert_clean(owner)
+        friend.run()
+        self.assert_clean(friend)
+        self.assertEqual(friend.session_state[prefix+"_code"],self.group["join_code"])
+        root=prefix+"_draft_"+self.group["id"]+"_"
+        draft=root+friend.session_state[root+"generation"]+"_"
+        friend.number_input(key=draft+"qty_"+self.item["id"]).set_value(1).run()
+        friend.button(key=draft+"submit").click().run()
+        self.assert_clean(friend)
+        g=self.db.group(self.table["id"],self.group["join_code"])
+        self.assertEqual(g["orders"][0]["table_id"],other_table["id"])
+        self.assertEqual(g["total_paise"],self.item["price_paise"])
+        owner.run()
+        self.assert_clean(owner)
+        self.assertIn(other_table["label"]," ".join(x.value for x in owner.markdown))
+
 
 if __name__=="__main__":
     unittest.main()

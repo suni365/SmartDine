@@ -93,3 +93,31 @@ CREATE TABLE IF NOT EXISTS order_allergies (
  order_id TEXT PRIMARY KEY REFERENCES orders(id),
  allergies TEXT NOT NULL, comment TEXT NOT NULL, acknowledged_at TEXT
 );
+
+-- V2.6 cross-table family invitations - additive, no existing row changes.
+CREATE TABLE IF NOT EXISTS dining_group_codes (
+ group_id TEXT PRIMARY KEY REFERENCES dining_groups(id),
+ restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ short_code TEXT NOT NULL,
+ UNIQUE(restaurant_id,short_code)
+);
+CREATE TABLE IF NOT EXISTS dining_group_tables (
+ group_id TEXT NOT NULL REFERENCES dining_groups(id),
+ table_id TEXT NOT NULL REFERENCES dining_tables(id),
+ party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 30),
+ PRIMARY KEY(group_id,table_id)
+);
+CREATE INDEX IF NOT EXISTS dining_group_tables_table ON dining_group_tables(table_id);
+CREATE TABLE IF NOT EXISTS dining_join_requests (
+ id TEXT PRIMARY KEY,
+ group_id TEXT NOT NULL REFERENCES dining_groups(id),
+ table_id TEXT NOT NULL REFERENCES dining_tables(id),
+ party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 30),
+ expires_at INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('PENDING','APPROVED','REJECTED'))
+);
+CREATE INDEX IF NOT EXISTS dining_join_requests_group ON dining_join_requests(group_id,status,expires_at);
+CREATE TABLE IF NOT EXISTS dining_join_attempts (
+ table_id TEXT PRIMARY KEY REFERENCES dining_tables(id),
+ window_start INTEGER NOT NULL, attempts INTEGER NOT NULL
+);
