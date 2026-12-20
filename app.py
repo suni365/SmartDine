@@ -757,7 +757,7 @@ def overview():
         st.caption("Includes one estimated guest per takeaway visit · refreshed every 5 seconds")
     staff_service_panel()
     with st.container(key="sd_feature_shortcuts"):
-        st.subheader("Smarter service. Simplified operations.")
+        st.markdown(section_header("Smarter service. Simplified operations."),unsafe_allow_html=True)
         for col,(title,description,target,photo) in zip(st.columns(3),FEATURES):
             with col:
                 st.markdown(feature_card(title,description,photo),unsafe_allow_html=True)
@@ -766,7 +766,7 @@ def overview():
                     st.rerun()
     if s["dishes"]:
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
-        st.subheader("Popular dishes")
+        st.markdown(section_header("Popular dishes"),unsafe_allow_html=True)
         st.bar_chart(data,x="Dish",y="Quantity",color="#087F70")
         report_table(data)
     else: st.info("No paid test orders for this date yet.")

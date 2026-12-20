@@ -40,7 +40,7 @@ def login_styles():
 .sd-login-header {
     margin: 0 calc(-1 * clamp(1rem, 4vw, 2.4rem));
     padding: 1.6rem 1rem 1.45rem;
-    background: linear-gradient(110deg, #314b29, #17604b);
+    background: var(--sd-service-heading, linear-gradient(110deg, #314b29, #17604b));
     color: white;
     text-align: center;
     border-bottom: 4px solid #efb453;
