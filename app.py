@@ -758,7 +758,6 @@ def overview():
         s=db.stats(rid,d)
         st.markdown(performance_cards(s,money),unsafe_allow_html=True)
         st.caption("Includes one estimated guest per takeaway visit · refreshed every 5 seconds")
-    staff_service_panel()
     with st.container(key="sd_feature_shortcuts"):
         st.markdown(section_header("Smarter service. Simplified operations."),unsafe_allow_html=True)
         for col,(title,description,target,photo) in zip(st.columns(3),FEATURES):
@@ -811,11 +810,10 @@ def overview():
             st.rerun()
 
 
+@st.fragment(run_every="5s")
 def staff_service_panel():
     requests=db.service_queue(rid)
     pending={r["id"] for r in requests if r["status"]=="PENDING"}
-    previous=st.session_state.get("service_seen_"+rid,set())
-    st.session_state["service_seen_"+rid]=pending
     with st.container(border=True):
         st.markdown("**🔔 Service bell · "+str(len(requests))+" open request(s)**")
         st.session_state.setdefault("service_sound",st.session_state.get("service_sound_enabled",True))
@@ -823,8 +821,11 @@ def staff_service_panel():
         st.session_state.service_sound_enabled=sound
         test=st.button("Test assistance buzzer",key="test_service_sound") if sound else False
         if sound:
-            st.caption("Keep this dashboard open. Test the buzzer once; if the browser blocks autoplay, press Play.")
-        if sound and (pending-previous or test):
+            st.caption("Keep this staff dashboard open with sound enabled. Test the buzzer once; if the browser blocks autoplay, press Play on the alarm.")
+        if sound and pending:
+            st.audio(chime(service=True,repeat=True),format="audio/wav",autoplay=True,loop=True)
+            st.caption("Assistance alarm repeats until every pending request is acknowledged.")
+        elif sound and test:
             st.audio(chime(service=True),format="audio/wav",autoplay=True)
         if pending:
             st.error(f"🔔 {len(pending)} table(s) need assistance. Please acknowledge the red alerts below.")
@@ -846,11 +847,9 @@ def service_page():
     pending=sum(r["status"]=="PENDING" for r in requests)
     acknowledged=sum(r["status"]=="ACKNOWLEDGED" for r in requests)
     st.markdown(f'<div class="sd-assistance-summary"><div><span>Open requests</span><strong>{len(requests)}</strong></div><div><span>Awaiting assistance</span><strong>{pending}</strong></div><div><span>Acknowledged</span><strong>{acknowledged}</strong></div></div>',unsafe_allow_html=True)
-    staff_service_panel()
 
 @st.fragment(run_every="5s")
 def kitchen():
-    staff_service_panel()
     st.markdown(section_header("Live preparation workflow"),unsafe_allow_html=True)
     st.caption("Dine-in group orders arrive immediately; takeaway orders arrive after test payment. Auto-refresh every 5 seconds.")
     orders=db.kitchen_orders(rid)
@@ -904,7 +903,6 @@ def kitchen():
 
 @st.fragment(run_every="5s")
 def billing():
-    staff_service_panel()
     st.markdown(process_steps([("Review bill","Review group and order totals",None),("Confirm payment","Confirm demo cash or online test payment",None),("Issue receipt","Download receipt and clear seats",None)]),unsafe_allow_html=True)
     st.markdown(section_header("Billing & payment records"),unsafe_allow_html=True)
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
@@ -1058,6 +1056,7 @@ elif st.query_params.get("order"):
     hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
+    staff_service_panel()
     render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]
     if page in WORKSPACES:
         with st.container(key="sd_workspace"):

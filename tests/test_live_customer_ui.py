@@ -180,13 +180,14 @@ class LiveUI(unittest.TestCase):
         self.assertTrue(self.st.has("markdown",self.table["label"]))
         self.st.events.clear()
         render()
-        self.assertFalse(self.st.has("audio","autoplay")) # pulse once per new request
+        self.assertTrue(self.st.has("audio","loop")) # repeats while unacknowledged
         self.assertTrue(self.st.has("markdown","ASSISTANCE REQUESTED"))
         self.db.advance_service("cafe",request["id"],"PENDING")
         self.st.events.clear()
         render()
         self.assertTrue(self.st.has("markdown","ACKNOWLEDGED"))
         self.assertFalse(self.st.has("markdown","sd-service-light"))
+        self.assertFalse(self.st.has("audio","loop"))
         self.db.advance_service("cafe",request["id"],"ACKNOWLEDGED")
         self.st.events.clear()
         render()

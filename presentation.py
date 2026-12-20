@@ -30,7 +30,7 @@ def encode_image(raw, max_size=(960,720)):
     except (ValueError,OSError,UnidentifiedImageError,Image.DecompressionBombError):
         raise RuleError("This image could not be read. Use a valid JPG, PNG or WEBP under 20 megapixels.") from None
 
-def chime(service=False):
+def chime(service=False,repeat=False):
     buf=io.BytesIO()
     rate=16000
     with wave.open(buf,"wb") as w:
@@ -41,6 +41,7 @@ def chime(service=False):
                 envelope=min(1,i/160,(rate*.20-i)/400)
                 frames.append(struct.pack("<h",int(7000*envelope*math.sin(2*math.pi*hz*i/rate))))
             w.writeframes(b"".join(frames)+b"\x00\x00"*800)
+        if repeat: w.writeframes(b"\x00\x00"*int(rate*2))
     return buf.getvalue()
 
 def instruction_groups(item):

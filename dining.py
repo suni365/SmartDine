@@ -137,6 +137,7 @@ class DiningStore(Store):
         g["orders"].sort(key=lambda o:o["order_number"])
         g["cancelled_orders"].sort(key=lambda o:o["order_number"])
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
+        g["bill_request_id"]=self._bill_request_id(c,g["id"])
         return g
 
     def submit_group_order(self,tid,code,cart,request_id,allergies=(),comment="",instructions=None):
@@ -218,8 +219,24 @@ class DiningStore(Store):
             g=self._with_orders(c,g)
             if not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]): raise RuleError("Request the bill after all orders are served.")
             self.q(c,"UPDATE dining_groups SET status='BILL_REQUESTED',payment_method=? WHERE id=?",(method,g["id"]))
+            self.q(c,"INSERT INTO dining_bill_requests VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET request_id=excluded.request_id",(g["id"],ident()))
 
-    def _pay(self,c,g,method):
+    def _bill_request_id(self,c,gid):
+        saved=self.one(c,"SELECT request_id FROM dining_bill_requests WHERE group_id=?",(gid,))
+        return saved["request_id"] if saved else "legacy"
+
+    def reopen_bill(self,tid,code,expected_request):
+        """Reopen an unpaid requested bill; never change a paid/closed bill."""
+        with self.tx(True) as c:
+            g=self._group(c,tid,code,True)
+            if g["status"]!="BILL_REQUESTED" or self._bill_request_id(c,g["id"])!=expected_request:
+                raise RuleError("This bill has changed or already been paid. Refresh and ask staff if needed.")
+            self.q(c,"UPDATE dining_groups SET status='OPEN',payment_method=NULL WHERE id=?",(g["id"],))
+            self.q(c,"DELETE FROM dining_bill_requests WHERE group_id=?",(g["id"],))
+
+    def _pay(self,c,g,method,expected_request=None):
+        if expected_request is not None and self._bill_request_id(c,g["id"])!=expected_request:
+            raise RuleError("The bill changed. Refresh and confirm the current amount.")
         if g["status"] in ("PAID","CLOSED") and g["payment_method"]==method: return
         if g["status"]!="BILL_REQUESTED" or g["payment_method"]!=method: raise RuleError("No matching bill request.")
         ref=method.lower()+"_"+ident()
@@ -227,14 +244,14 @@ class DiningStore(Store):
         self.q(c,"UPDATE orders SET payment_status='PAID',paid_at=?,business_date=?,payment_ref=? || id WHERE id IN (SELECT order_id FROM dining_group_orders WHERE group_id=?) AND payment_status='PENDING'",(ts,today(),ref+"_",g["id"]))
         self.q(c,"UPDATE dining_groups SET status='PAID',paid_at=?,payment_ref=? WHERE id=?",(ts,ref,g["id"]))
 
-    def simulate_group_payment(self,tid,code):
-        with self.tx(True) as c: self._pay(c,self._group(c,tid,code,True),"ONLINE_TEST")
+    def simulate_group_payment(self,tid,code,expected_request=None):
+        with self.tx(True) as c: self._pay(c,self._group(c,tid,code,True),"ONLINE_TEST",expected_request)
 
-    def confirm_cash(self,r,gid):
+    def confirm_cash(self,r,gid,expected_request=None):
         with self.tx(True) as c:
             g=self.one(c,"SELECT * FROM dining_groups WHERE id=? AND restaurant_id=?"+(" FOR UPDATE" if self.url else ""),(gid,r))
             if not g: raise RuleError("Dining group unavailable.")
-            self._pay(c,g,"CASH")
+            self._pay(c,g,"CASH",expected_request)
 
     def close_group(self,r,gid):
         with self.tx(True) as c:
