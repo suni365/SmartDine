@@ -19,6 +19,7 @@ from login_presentation import login_styles, login_header, login_features
 from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
 from analytics_presentation import analytics_styles, analytics_header, sales_summary, sales_chart, stock_summary, stock_row
 from order_activity_presentation import activity_styles, activity_header, activity_summary, activity_filter, order_cards, LABELS
+from staff_presentation import WORKSPACES, workspace_styles, workspace_header, section_header, process_steps, stock_totals, inventory_table
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -724,7 +725,12 @@ def staff_login():
     if next_page in pages:
         st.session_state["staff_workspace"]=next_page
     page=st.sidebar.radio("Workspace",pages,key="staff_workspace")
-    if page!="Overview":
+    if page in WORKSPACES:
+        brand=db.branding(rid) or {"name":rname}
+        st.markdown(workspace_styles(),unsafe_allow_html=True)
+        st.markdown(workspace_header(page,brand),unsafe_allow_html=True)
+        notice()
+    elif page!="Overview":
         hero("Restaurant command centre.","Operations, insights and service in sync.")
         notice()
     return page
@@ -829,7 +835,7 @@ def service_page():
 @st.fragment(run_every="5s")
 def kitchen():
     staff_service_panel()
-    st.subheader("Kitchen live queue")
+    st.markdown(section_header("Live preparation workflow"),unsafe_allow_html=True)
     st.caption("Dine-in group orders arrive immediately; takeaway orders arrive after test payment. Auto-refresh every 5 seconds.")
     orders=db.kitchen_orders(rid)
     sound=st.toggle("Enable new-order sound",key="kitchen_sound")
@@ -843,11 +849,10 @@ def kitchen():
     if sound and (arrived or test):
         st.audio(chime(),format="audio/wav",autoplay=True)
         st.caption("If your browser blocks automatic sound, press Play. Keep this tab open.")
-    c=st.columns(3)
-    for col,status,tone in zip(c,STAGES[:3],("blue","amber","green")): kpi(col,status.title(),sum(o["status"]==status for o in orders),tone)
+    st.markdown(process_steps([("New orders","Review order and dietary requirements",sum(o["status"]=="NEW" for o in orders)),("Preparing","Kitchen preparing food",sum(o["status"]=="PREPARING" for o in orders)),("Ready","Serve or hand over for pickup",sum(o["status"]=="READY" for o in orders))]),unsafe_allow_html=True)
     if not orders: st.info("No active orders. New orders will appear automatically.")
     for o in sorted(orders,key=lambda x:x["created_at"]):
-        with st.container(border=True):
+        with st.container(border=True,key="sd_kitchen_card_"+o["status"].lower()+"_"+o["id"]):
             order_badge(o)
             st.markdown(f'### Order #{o["id"][:8].upper()}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
@@ -873,7 +878,8 @@ def kitchen():
 @st.fragment(run_every="5s")
 def billing():
     staff_service_panel()
-    st.subheader("Billing & payment records")
+    st.markdown(process_steps([("Review bill","Review group and order totals",None),("Confirm payment","Confirm demo cash or online test payment",None),("Issue receipt","Download receipt and clear seats",None)]),unsafe_allow_html=True)
+    st.markdown(section_header("Billing & payment records"),unsafe_allow_html=True)
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
     staff_bills(db,rid,day)
     orders=db.paid_orders(rid,day)
@@ -881,12 +887,12 @@ def billing():
     revenue_channels(orders)
     if not orders: st.info("No paid test receipts yet.")
     else:
-        st.markdown("### Table-wise and takeaway daily collections")
+        st.markdown(section_header("Table-wise and takeaway daily collections"),unsafe_allow_html=True)
         totals=db.table_totals(rid,day)
         table_data=pd.DataFrame([{"Table":x["table"],"Order type":channel_name(x["order_type"]),"Paid orders":x["orders"],"Items":x["items"],"Test collections (INR)":x["total_paise"]/100} for x in totals])
         report_table(table_data)
         st.download_button("Download daily table summary",table_data.to_csv(index=False),file_name=f"table-collections-{day}.csv",mime="text/csv")
-        st.markdown("### Individual order receipts")
+        st.markdown(section_header("Individual order receipts"),unsafe_allow_html=True)
     restaurant_name=(db.branding(rid) or {"name":rname})["name"]
     st.write(restaurant_name)
     grouped_visits={g["id"] for g in db.staff_groups(rid,day)}
@@ -904,10 +910,11 @@ def billing():
 
 
 def inventory():
-    st.subheader("Menu & inventory")
+    st.markdown(section_header("Menu & Inventory","Add or edit menu items, prices and photos"),unsafe_allow_html=True)
     if st.session_state.pop("inventory_saved",False): st.success("Dish saved successfully.")
     st.caption("Stock at zero is automatically hidden from the customer menu. Changes apply to future orders.")
     items=db.menu(rid,photos=True)
+    st.markdown(stock_totals(items),unsafe_allow_html=True)
     chosen=st.selectbox("Select a dish to edit",["new"]+[m["id"] for m in items],format_func=lambda x:"＋ Add a new dish" if x=="new" else next(m["name"]+" · "+str(m["stock"])+" in stock" for m in items if m["id"]==x))
     m=next((m for m in items if m["id"]==chosen),None)
     with st.form("item_"+chosen,clear_on_submit=True):
@@ -931,7 +938,7 @@ def inventory():
                 st.session_state["inventory_saved"]=True
                 st.rerun()
             except Exception as e: fail(e)
-    st.markdown("### Quick stock editor")
+    st.markdown(section_header("Quick Stock Editor","Set exact portions available"),unsafe_allow_html=True)
     st.caption("Set the exact available quantity for an existing dish. This does not change its price, description or photo.")
     if st.session_state.pop("stock_saved",False): st.success("Stock quantity updated successfully.")
     if items:
@@ -952,12 +959,12 @@ def inventory():
                 except Exception as e: fail(e)
     else:
         st.info("Add a dish above to begin managing stock.")
-    inventory_rows=[{"Dish":i["name"],"Category":i["category"],"Price":money(i["price_paise"]),"Stock":i["stock"],"Visible":bool(i["active"] and i["stock"])} for i in items]
-    inventory_frame=pd.DataFrame(inventory_rows)
-    if not inventory_frame.empty:
-        report_table(inventory_frame)
+    st.markdown(section_header("Stock overview","Current quantity and customer-menu visibility"),unsafe_allow_html=True)
+    if items:
+        st.markdown(inventory_table(items,money),unsafe_allow_html=True)
     else:
         st.info("No dishes yet.")
+
 
 def branding_ui():
     st.subheader("Restaurant branding")
@@ -979,7 +986,8 @@ def branding_ui():
             except Exception as e: fail(e)
 
 def tables_ui():
-    st.subheader("Table QR codes")
+    st.markdown(process_steps([("Create table","Set table name and seat capacity",None),("Generate QR","Download the actual table-specific QR",None),("Scan & order","Guest opens the digital menu",None)]),unsafe_allow_html=True)
+    st.markdown(section_header("Table QR codes"),unsafe_allow_html=True)
     st.caption("Set APP_URL to the final deployed HTTPS address before printing.")
     with st.form("new_table"):
         label=st.text_input("Table name / number")
@@ -989,7 +997,7 @@ def tables_ui():
                 try: db.add_table(rid,label); st.rerun()
                 except Exception as e: fail(e)
     def qr_card(t,takeaway=False):
-        with st.container(border=True):
+        with st.container(border=True,key="sd_qr_card_"+t["id"]):
             if takeaway:
                 st.markdown('<div class="sd-takeaway">🛍️ TAKEAWAY QR</div>',unsafe_allow_html=True)
             else: table_badge(t["label"])
@@ -1004,10 +1012,10 @@ def tables_ui():
             st.link_button("Open Takeaway Menu" if takeaway else "Open Customer Menu",url,use_container_width=True,type="primary")
             with st.expander("Show / Copy Menu Link"):
                 st.code(url,language=None)
-    st.markdown("### Takeaway QR")
+    st.markdown(section_header("Takeaway QR","Dedicated pickup ordering"),unsafe_allow_html=True)
     try: qr_card(db.takeaway_point(rid),True)
     except Exception as e: fail(e)
-    st.markdown("### Dine-in table QR codes")
+    st.markdown(section_header("Dine-in table QR codes","Manage seating and scan-to-order links"),unsafe_allow_html=True)
     for t in db.tables(rid):
         seat_settings(db,rid,t)
         qr_card(t)
@@ -1021,7 +1029,12 @@ elif st.query_params.get("order"):
     hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
-    {"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]()
+    render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]
+    if page in WORKSPACES:
+        with st.container(key="sd_workspace"):
+            render()
+    else:
+        render()
 st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2 dining groups · DEVELOPMENT DEMO")
 
 
