@@ -54,8 +54,12 @@ class DiningStore(Store):
             return self._with_orders(c,g)
 
     def _with_orders(self,c,g):
-        g["orders"]=self.rows(c,"SELECT o.* FROM orders o JOIN dining_group_orders l ON l.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
+        g["orders"]=self.rows(c,"SELECT o.*,a.acknowledged_at FROM orders o JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
         for o in g["orders"]: o["items"]=self._order_items(c,o["id"])
+        g["cancelled_orders"]=self.rows(c,"SELECT o.*,x.cancelled_at FROM orders o JOIN cancelled_group_orders x ON x.order_id=o.id WHERE x.group_id=? ORDER BY x.cancelled_at,o.id",(g["id"],))
+        for o in g["cancelled_orders"]:
+            o["status"]="CANCELLED"
+            o["items"]=self._order_items(c,o["id"])
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
         return g
 
@@ -70,6 +74,8 @@ class DiningStore(Store):
             raise RuleError("Invalid cooking instructions.")
         with self.tx(True) as c:
             g=self._group(c,tid,code,True)
+            if self.one(c,"SELECT order_id FROM cancelled_group_orders WHERE order_id=?",(request_id,)):
+                raise RuleError("That order was cancelled. Start a new order.")
             prev=self.one(c,"SELECT o.*,l.group_id FROM orders o JOIN dining_group_orders l ON l.order_id=o.id WHERE o.id=?",(request_id,))
             if prev:
                 saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
@@ -92,6 +98,37 @@ class DiningStore(Store):
             self.q(c,"INSERT INTO order_allergies(order_id,allergies,comment) VALUES (?,?,?)",(request_id,allergies,comment))
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),request_id,"NEW",now()))
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
+
+    def cancel_group_order(self,tid,code,oid):
+        """Cancel a still-unacknowledged unpaid dine-in order exactly once.
+
+        Keep the order and its items for audit. Detach the cancelled order from
+        active billing and close its checkout so even older clients cannot pay it.
+        Lock the same order row that kitchen advancement/acknowledgement uses.
+        """
+        with self.tx(True) as c:
+            g=self._group(c,tid,code,True)
+            if self.one(c,"SELECT order_id FROM cancelled_group_orders WHERE group_id=? AND order_id=?",(g["id"],oid)):
+                return False
+            if g["status"]!="OPEN": raise RuleError("This bill is already requested or paid.")
+            lock=" FOR UPDATE" if self.url else ""
+            o=self.one(c,"SELECT * FROM orders WHERE id=? AND restaurant_id=?"+lock,(oid,g["restaurant_id"]))
+            link=self.one(c,"SELECT group_id FROM dining_group_orders WHERE order_id=?",(oid,))
+            if not o or not link or link["group_id"]!=g["id"]:
+                raise RuleError("Order unavailable in your family group.")
+            a=self.one(c,"SELECT acknowledged_at FROM order_allergies WHERE order_id=?",(oid,))
+            if o["status"]!="NEW" or o["payment_status"]!="PENDING" or (a and a["acknowledged_at"]):
+                raise RuleError("The kitchen has already acknowledged or started this order. Please contact staff.")
+            for i in self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=? ORDER BY item_id",(oid,)):
+                if self.q(c,"UPDATE menu SET stock=stock+? WHERE id=? AND restaurant_id=?",(i["qty"],i["item_id"],g["restaurant_id"])).rowcount!=1:
+                    raise RuleError("Could not restore stock; please contact staff.")
+            ts=now()
+            self.q(c,"INSERT INTO cancelled_group_orders VALUES (?,?,?)",(oid,g["id"],ts))
+            self.q(c,"INSERT INTO closed_checkouts VALUES (?) ON CONFLICT(order_id) DO NOTHING",(oid,))
+            self.q(c,"UPDATE orders SET status='AWAITING_PAYMENT',payment_status='FAILED' WHERE id=?",(oid,))
+            self.q(c,"DELETE FROM dining_group_orders WHERE order_id=?",(oid,))
+            self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,"CANCELLED",ts))
+            return True
 
     def request_bill(self,tid,code,method):
         if method not in ("CASH","ONLINE_TEST"): raise RuleError("Choose a payment method.")
@@ -142,7 +179,10 @@ class DiningStore(Store):
 
     def acknowledge_allergy(self,r,oid):
         with self.tx(True) as c:
-            if not self.q(c,"UPDATE order_allergies SET acknowledged_at=? WHERE order_id IN (SELECT id FROM orders WHERE restaurant_id=? AND id=?) AND acknowledged_at IS NULL",(now(),r,oid)).rowcount: raise RuleError("Already acknowledged or unavailable.")
+            o=self.one(c,"SELECT * FROM orders WHERE id=? AND restaurant_id=?"+(" FOR UPDATE" if self.url else ""),(oid,r))
+            if not o or o["status"]!="NEW" or self.one(c,"SELECT order_id FROM cancelled_group_orders WHERE order_id=?",(oid,)):
+                raise RuleError("Already acknowledged or unavailable.")
+            if not self.q(c,"UPDATE order_allergies SET acknowledged_at=? WHERE order_id=? AND acknowledged_at IS NULL",(now(),oid)).rowcount: raise RuleError("Already acknowledged or unavailable.")
 
     def advance(self,r,oid,expected):
         if expected not in STAGES[:-1]: raise RuleError("Order cannot advance.")

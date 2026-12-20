@@ -271,6 +271,8 @@ class Store:
             o=self.one(c,"SELECT o.*,t.label,t.token AS table_token, p.collection_token FROM orders o JOIN dining_tables t ON o.table_id=t.id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.tracking_token=?",(k,))
             if o:
                 o["checkout_closed"]=bool(self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)))
+                if self.one(c,"SELECT order_id FROM cancelled_group_orders WHERE order_id=?",(o["id"],)):
+                    o["status"]="CANCELLED"
                 self._order_label(o)
                 o["items"]=self._order_items(c,o["id"])
                 o["events"]=self.rows(c,"SELECT * FROM order_events WHERE order_id=? ORDER BY occurred_at,id",(o["id"],))
