@@ -101,3 +101,16 @@ CREATE TABLE IF NOT EXISTS cancelled_group_orders (
  cancelled_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cancelled_group_orders_group ON cancelled_group_orders(group_id);
+
+-- Short family invitations are table-scoped aliases, never order credentials.
+CREATE TABLE IF NOT EXISTS family_invites (
+ group_id TEXT PRIMARY KEY REFERENCES dining_groups(id),
+ table_id TEXT NOT NULL REFERENCES dining_tables(id),
+ code TEXT NOT NULL CHECK(length(code)=4),
+ UNIQUE(table_id,code)
+);
+CREATE TABLE IF NOT EXISTS family_join_limits (
+ table_id TEXT PRIMARY KEY REFERENCES dining_tables(id),
+ window_start BIGINT NOT NULL,
+ failures INTEGER NOT NULL CHECK(failures>=0)
+);

@@ -1,7 +1,13 @@
 """Dining group workflows; all mutations are transactional."""
 import secrets
 import json
+import re
+import string
+import time
 from store import Store, RuleError, ident, token, now, today, STAGES
+
+FAMILY_JOIN_WINDOW = 300
+FAMILY_JOIN_MAX_FAILURES = 5
 
 ALLERGENS = ("Peanuts / tree nuts", "Milk / dairy", "Eggs", "Wheat / gluten", "Fish / shellfish")
 
@@ -47,6 +53,54 @@ class DiningStore(Store):
                 if self.q(c,"INSERT INTO dining_groups(id,restaurant_id,table_id,join_code,party_size,status,created_at) VALUES (?,?,?,?,?,'OPEN',?) ON CONFLICT(join_code) DO NOTHING",(request_id,r,tid,code,party,now())).rowcount:
                     return self._group(c,tid,code)
             raise RuleError("Could not create group. Try again.")
+
+    def family_number(self,tid,private_code):
+        """Create/retrieve a short invitation without replacing the private group credential."""
+        with self.tx(True) as c:
+            t=self.one(c,"SELECT * FROM dining_tables WHERE id=?"+(" FOR UPDATE" if self.url else ""),(tid,))
+            if not t: raise RuleError("Dining table unavailable.")
+            g=self._group(c,tid,private_code,True)
+            if g["status"]!="OPEN": raise RuleError("This family is no longer accepting guests.")
+            existing=self.one(c,"SELECT code FROM family_invites WHERE group_id=?",(g["id"],))
+            if existing: return existing["code"]
+            for _ in range(30):
+                code="".join(secrets.choice(string.ascii_uppercase) for _ in range(2))+"".join(secrets.choice(string.digits) for _ in range(2))
+                if self.q(c,"INSERT INTO family_invites VALUES (?,?,?) ON CONFLICT DO NOTHING",(g["id"],tid,code)).rowcount:
+                    return code
+            raise RuleError("Could not create family number. Please retry.")
+
+    def join_family(self,table_token,number):
+        """Exchange a same-table invitation for an internal private group credential.
+
+        Limit incorrect guesses persistently across phone sessions. Legacy long
+        codes remain accepted, but short invitations are valid only while OPEN.
+        """
+        number=number.strip().upper()
+        result=None
+        with self.tx(True) as c:
+            t=self.one(c,"SELECT * FROM dining_tables WHERE token=?"+(" FOR UPDATE" if self.url else ""),(table_token,))
+            if not t or self.one(c,"SELECT table_id FROM takeaway_points WHERE table_id=?",(t["id"],)):
+                raise RuleError("Dining group unavailable for this table.")
+            tid=t["id"]
+            ts=int(time.time())
+            limit=self.one(c,"SELECT * FROM family_join_limits WHERE table_id=?",(tid,))
+            start=limit["window_start"] if limit and ts-limit["window_start"]<FAMILY_JOIN_WINDOW else ts
+            failures=limit["failures"] if limit and start==limit["window_start"] and ts-limit["window_start"]<FAMILY_JOIN_WINDOW else 0
+            if failures>=FAMILY_JOIN_MAX_FAILURES:
+                raise RuleError("Too many incorrect family numbers. Please try again in a few minutes or ask staff.")
+            lock=" FOR UPDATE" if self.url else ""
+            if re.fullmatch(r"[A-Z]{2}[0-9]{2}",number):
+                invite=self.one(c,"SELECT group_id FROM family_invites WHERE table_id=? AND code=?",(tid,number))
+                if invite:
+                    result=self.one(c,"SELECT * FROM dining_groups WHERE id=? AND table_id=?"+lock,(invite["group_id"],tid))
+                    if result and result["status"]!="OPEN": result=None
+            elif re.fullmatch(r"[0-9A-F]{16}",number):
+                result=self.one(c,"SELECT * FROM dining_groups WHERE table_id=? AND join_code=?"+lock,(tid,number))
+                if result and result["status"]=="CLOSED": result=None
+            if not result:
+                self.q(c,"INSERT INTO family_join_limits VALUES (?,?,?) ON CONFLICT(table_id) DO UPDATE SET window_start=excluded.window_start,failures=excluded.failures",(tid,start,failures+1))
+        if not result: raise RuleError("Family number not found for this table. Check with your group.")
+        return result
 
     def group(self,tid,code):
         with self.tx() as c:
@@ -162,6 +216,7 @@ class DiningStore(Store):
             g=self.one(c,"SELECT * FROM dining_groups WHERE id=? AND restaurant_id=?"+(" FOR UPDATE" if self.url else ""),(gid,r))
             if not g or (g["status"]!="PAID" and (g["status"]!="OPEN" or self.one(c,"SELECT order_id FROM dining_group_orders WHERE group_id=?",(gid,)))): raise RuleError("Only paid or empty open groups may be cleared.")
             self.q(c,"UPDATE dining_groups SET status='CLOSED' WHERE id=?",(gid,))
+            self.q(c,"DELETE FROM family_invites WHERE group_id=?",(gid,))
 
     def staff_groups(self,r,day=None):
         with self.tx() as c:

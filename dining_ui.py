@@ -13,7 +13,7 @@ def receipt(g):
         for i in o["items"]: lines.append(f"{i['qty']} × {i['name']} — {amount(i['qty']*i['unit_paise'])}")
     return "\n".join(lines+[f"TOTAL: {amount(g['total_paise'])}","DEMO ONLY — NOT A TAX INVOICE"])
 
-def customer_group(db,t):
+def customer_group(db,t,render_photo,photo_credits):
     tid=t["id"]
     prefix="group_"+tid
     codekey=prefix+"_code"
@@ -24,14 +24,13 @@ def customer_group(db,t):
             if st.session_state.get(stepkey)=="join":
                 st.markdown('<div class="sd-dining-step">Join a family</div>',unsafe_allow_html=True)
                 st.subheader("Enter your family number")
-                st.caption("Ask the person who started dining for their private family number. Only join people paying together.")
+                st.caption("Ask your family for their four-character number, such as AB12. Only join people paying together.")
                 with st.form(prefix+"_join"):
-                    code=st.text_input("Family number",type="password")
+                    code=st.text_input("Family number",type="password",placeholder="AB12",max_chars=16)
                     join=st.form_submit_button("Join family",type="primary",use_container_width=True)
                 if join:
                     try:
-                        g=db.group(tid,code)
-                        if g["status"]=="CLOSED": raise RuleError("This group has already checked out.")
+                        g=db.join_family(t["token"],code)
                         st.session_state[codekey]=g["join_code"]
                         st.session_state[stepkey]="menu"
                         st.session_state[prefix+"_individual"]=False
@@ -104,7 +103,10 @@ def customer_group(db,t):
         with st.container(key="sd_dining_onboarding"):
             st.markdown('<div class="sd-dining-step">Step 2 of 3</div>',unsafe_allow_html=True)
             st.subheader("Your family number")
-            st.code(g["join_code"],language=None)
+            try:
+                st.code(db.family_number(tid,g["join_code"]),language=None)
+            except RuleError as e:
+                st.warning(str(e))
             st.caption(f'{g["party_size"]} guests · One consolidated bill')
             st.info("Share this private family number only with members of your group. They should scan this table's QR and select Join an existing family.")
             if st.button("Continue to menu",key=prefix+"_continue",type="primary",use_container_width=True):
@@ -117,8 +119,12 @@ def customer_group(db,t):
         st.caption("Individual order · Separate bill")
     else:
         st.caption(f"Dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
-        with st.expander("Show family number"):
-            st.code(g["join_code"],language=None)
+        if g["status"]=="OPEN":
+            with st.expander("Show family number"):
+                try:
+                    st.code(db.family_number(tid,g["join_code"]),language=None)
+                except RuleError as e:
+                    st.warning(str(e))
     if st.button("Refresh orders",key=prefix+"_refresh"): st.rerun()
     if st.button("Leave this dining session" if individual else "Leave this group on this phone",key=prefix+"_leave"):
         st.session_state.pop(codekey,None)
@@ -158,16 +164,21 @@ def customer_group(db,t):
         with st.form(prefix+"_order_"+g["id"]):
             st.subheader("Choose your food")
             cart={};instructions={}
-            for m in db.menu(t["restaurant_id"],available=True):
-                cols=st.columns([3,1])
-                cols[0].write(f"**{m['name']}** — {amount(m['price_paise'])}")
-                q=cols[1].number_input("Qty",0,min(100,m["stock"]),0,key=prefix+g["id"]+m["id"],label_visibility="collapsed")
+            for m in db.menu(t["restaurant_id"],available=True,photos=True):
+                with st.container(border=True):
+                    picture,info=st.columns([1,2])
+                    with picture: render_photo(m)
+                    with info:
+                        st.write(f"**{m['name']}** — {amount(m['price_paise'])}")
+                        if m["description"]: st.caption(m["description"])
+                        q=st.number_input("Qty",0,min(100,m["stock"]),0,key=prefix+g["id"]+m["id"],label_visibility="collapsed")
                 if q: cart[m["id"]]=q
             st.markdown("**Food allergies / special requirements**")
             allergies=[a for a in ALLERGENS if st.checkbox(a,key=prefix+g["id"]+a)]
             comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500)
             st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
             submit=st.form_submit_button("Send order directly to kitchen",type="primary")
+        photo_credits()
         if submit:
             try:
                 db.submit_group_order(tid,g["join_code"],cart,st.session_state.setdefault(prefix+"_order_id",ident()),allergies,comment)
