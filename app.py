@@ -330,6 +330,11 @@ def track(k, *, inline=False, show_return=True):
         if not o:
             st.error("Invalid or expired order link.")
             return
+        if o["status"]=="CANCELLED":
+            st.info("This order was cancelled before kitchen preparation. No payment is due.")
+            if show_return:
+                st.link_button("Return to table menu",base+"?"+urlencode({"table":o["table_token"]}),use_container_width=True)
+            return
         action=st.session_state.get("payment_action")
         busy=bool(action and action[0]==k)
         takeaway=o["order_type"]=="TAKEAWAY"
@@ -518,7 +523,9 @@ def customer(t):
     hero("Discover your next favourite.", "Order for collection" if takeaway else "Fresh flavours · order right from your table",t["restaurant_id"])
     notice()
     if not takeaway:
-        customer_service_bell(t["token"])
+        group_prefix="group_"+t["id"]
+        if st.session_state.get(group_prefix+"_code") and st.session_state.get(group_prefix+"_onboarding")!="family":
+            customer_service_bell(t["token"])
         customer_group(db,t)
         return
     install_checkout_guard()

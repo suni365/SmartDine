@@ -78,13 +78,13 @@ def sales_chart(trend):
     return (alt.Chart(alt.Data(values=rows))
             .mark_bar(cornerRadiusTopLeft=6,cornerRadiusTopRight=6,size=28)
             .encode(x=alt.X("day:N",sort=[row["day"] for row in rows],title=None,
-                            axis=alt.Axis(labelAngle=0,labelColor="#E7EEF6",labelFontSize=11,domainColor="#BC995E",tickColor="#BC995E")),
+                            axis=alt.Axis(labelAngle=0,labelColor="#E7EEF6",labelFontSize=11,domainColor="#94B59A",tickColor="#94B59A")),
                     y=alt.Y("Revenue:Q",title="Test revenue (INR)",scale=alt.Scale(domain=[0,max(1,max_revenue*1.12)]),
-                            axis=alt.Axis(labelColor="#E7EEF6",titleColor="#E7EEF6",gridColor="#967443",format=",.0f")),
+                            axis=alt.Axis(labelColor="#E7EEF6",titleColor="#E7EEF6",gridColor="#527D64",format=",.0f")),
                     color=alt.condition("datum.latest",alt.value("#F4C873"),alt.value("#2AC7AD")),
                     tooltip=[alt.Tooltip("Date:N"),alt.Tooltip("Revenue:Q",title="Test revenue (INR)",format=",.2f")])
             .properties(height=260)
-            .configure(background="#4A321B",font="sans-serif")
+            .configure(background="#234C39",font="sans-serif")
             .configure_view(strokeOpacity=0))
 
 

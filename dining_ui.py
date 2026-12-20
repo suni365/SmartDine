@@ -16,43 +16,82 @@ def customer_group(db,t):
     prefix="group_"+tid
     codekey=prefix+"_code"
     st.subheader("🍽️ "+t["label"])
-    st.caption("One bill per dining group. Share your private code only with people paying together.")
-    if st.button("Refresh orders",key=prefix+"_refresh"): st.rerun()
+    stepkey=prefix+"_onboarding"
     if not st.session_state.get(codekey):
-        s=db.seats(tid)
-        st.metric("Available seats",max(0,s["capacity"]-s["occupied"]))
-        if not s["capacity"]: st.warning("Ask staff to configure table seating.")
-        with st.form(prefix+"_create"):
-            party=st.number_input("Number of guests in your group",min_value=1,max_value=max(1,s["capacity"]),value=1)
-            create=st.form_submit_button("Start a new dining group",disabled=s["capacity"]<=s["occupied"])
-        if create:
-            try:
-                req=st.session_state.setdefault(prefix+"_create_id",ident())
-                g=db.create_group(tid,t["restaurant_id"],party,req)
-                st.session_state[codekey]=g["join_code"]
-                st.session_state.pop(prefix+"_create_id",None)
+        with st.container(key="sd_dining_onboarding"):
+            if st.session_state.get(stepkey)=="join":
+                st.markdown('<div class="sd-dining-step">Join a family</div>',unsafe_allow_html=True)
+                st.subheader("Enter your family number")
+                st.caption("Ask the person who started dining for their private family number. Only join people paying together.")
+                with st.form(prefix+"_join"):
+                    code=st.text_input("Family number",type="password")
+                    join=st.form_submit_button("Join family",type="primary",use_container_width=True)
+                if join:
+                    try:
+                        g=db.group(tid,code)
+                        if g["status"]=="CLOSED": raise RuleError("This group has already checked out.")
+                        st.session_state[codekey]=g["join_code"]
+                        st.session_state[stepkey]="menu"
+                        st.rerun()
+                    except RuleError as e: st.error(str(e))
+                if st.button("Back to start",key=prefix+"_back",use_container_width=True):
+                    st.session_state.pop(stepkey,None)
+                    st.rerun()
+                return
+            st.markdown('<div class="sd-dining-step">Step 1 of 3</div>',unsafe_allow_html=True)
+            st.subheader("How many people are dining?")
+            s=db.seats(tid)
+            available=max(0,s["capacity"]-s["occupied"])
+            if not s["capacity"]:
+                st.warning("Ask staff to configure table seating.")
+            elif not available:
+                st.info("This table is full. Join your existing family below or ask staff for assistance.")
+            else:
+                party=st.selectbox("Number of people",list(range(1,available+1)),index=None,
+                                   placeholder="Select number of people",key=prefix+"_party")
+                if party is not None:
+                    if st.button("Start dining",key=prefix+"_start",type="primary",use_container_width=True):
+                        try:
+                            req=st.session_state.setdefault(prefix+"_create_id",ident())
+                            g=db.create_group(tid,t["restaurant_id"],party,req)
+                            st.session_state[codekey]=g["join_code"]
+                            st.session_state[stepkey]="family"
+                            st.session_state.pop(prefix+"_create_id",None)
+                            st.rerun()
+                        except RuleError as e: st.error(str(e))
+            st.divider()
+            if st.button("Join an existing family",key=prefix+"_join_path",use_container_width=True):
+                st.session_state[stepkey]="join"
                 st.rerun()
-            except RuleError as e: st.error(str(e))
-        with st.form(prefix+"_join"):
-            code=st.text_input("Private group code",type="password")
-            join=st.form_submit_button("Join my family's group")
-        if join:
-            try:
-                g=db.group(tid,code)
-                if g["status"]=="CLOSED": raise RuleError("This group has already checked out.")
-                st.session_state[codekey]=g["join_code"];st.rerun()
-            except RuleError as e: st.error(str(e))
         return
     try: g=db.group(tid,st.session_state[codekey])
     except RuleError as e:
         st.error(str(e))
-        if st.button("Return to table"): st.session_state.pop(codekey,None);st.rerun()
+        if st.button("Return to table",key=prefix+"_return"):
+            st.session_state.pop(codekey,None)
+            st.session_state.pop(stepkey,None)
+            st.rerun()
         return
+    if st.session_state.get(stepkey)=="family":
+        with st.container(key="sd_dining_onboarding"):
+            st.markdown('<div class="sd-dining-step">Step 2 of 3</div>',unsafe_allow_html=True)
+            st.subheader("Your family number")
+            st.code(g["join_code"],language=None)
+            st.caption(f'{g["party_size"]} guests · One consolidated bill')
+            st.info("Share this private family number only with members of your group. They should scan this table's QR and select Join an existing family.")
+            if st.button("Continue to menu",key=prefix+"_continue",type="primary",use_container_width=True):
+                st.session_state[stepkey]="menu"
+                st.rerun()
+        return
+    st.markdown('<div class="sd-dining-step">Step 3 of 3 · Dining</div>',unsafe_allow_html=True)
     st.caption(f"Dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
-    with st.expander("Show private join code"):
+    with st.expander("Show family number"):
         st.code(g["join_code"],language=None)
+    if st.button("Refresh orders",key=prefix+"_refresh"): st.rerun()
     if st.button("Leave this group on this phone",key=prefix+"_leave"):
-        st.session_state.pop(codekey,None);st.rerun()
+        st.session_state.pop(codekey,None)
+        st.session_state.pop(stepkey,None)
+        st.rerun()
     a,b=st.columns(2)
     a.metric("Group bill",amount(g["total_paise"]))
     b.metric("Orders",len(g["orders"]))
@@ -60,6 +99,28 @@ def customer_group(db,t):
         with st.container(border=True):
             st.write(f"Order #{o['id'][:8].upper()} · {o['status'].title()}")
             for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+            if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
+                confirmkey=prefix+"_cancel_confirm_"+o["id"]
+                if st.session_state.get(confirmkey):
+                    st.warning("Cancel this entire order? Its items will be removed from the group bill.")
+                    yes,no=st.columns(2)
+                    if yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"]):
+                        try:
+                            db.cancel_group_order(tid,g["join_code"],o["id"])
+                            st.session_state.pop(confirmkey,None)
+                            st.rerun()
+                        except RuleError as e: st.error(str(e))
+                    if no.button("Keep order",key=prefix+"_cancel_no_"+o["id"]):
+                        st.session_state.pop(confirmkey,None)
+                        st.rerun()
+                elif st.button("Cancel order",key=prefix+"_cancel_"+o["id"]):
+                    st.session_state[confirmkey]=True
+                    st.rerun()
+    if g.get("cancelled_orders"):
+        with st.expander("Cancelled orders (not charged)"):
+            for o in g["cancelled_orders"]:
+                st.caption(f"Order #{o['id'][:8].upper()} · Cancelled")
+                for i in o["items"]: st.write(f"{i['qty']} × {i['name']}")
     if g["status"]=="OPEN":
         with st.form(prefix+"_order_"+g["id"]):
             st.subheader("Choose your food")

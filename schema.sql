@@ -93,3 +93,11 @@ CREATE TABLE IF NOT EXISTS order_allergies (
  order_id TEXT PRIMARY KEY REFERENCES orders(id),
  allergies TEXT NOT NULL, comment TEXT NOT NULL, acknowledged_at TEXT
 );
+
+-- Additive audit table: retains cancelled dine-in orders and their family association.
+CREATE TABLE IF NOT EXISTS cancelled_group_orders (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ group_id TEXT NOT NULL REFERENCES dining_groups(id),
+ cancelled_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cancelled_group_orders_group ON cancelled_group_orders(group_id);
