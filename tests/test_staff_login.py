@@ -1,0 +1,90 @@
+"""Staff login regression checks using Streamlit's actual widget runtime."""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from login_presentation import login_header, login_styles
+
+APP = Path(__file__).resolve().parents[1] / "app.py"
+
+
+class StaffLogin(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        previous = Path.cwd()
+        os.chdir(self.temp.name)
+        self.addCleanup(os.chdir, previous)
+        # Never connect to a live restaurant database in this test.
+        self.env = patch.dict(os.environ, {
+            "SMARTDINE_V2_DEV_DATABASE_URL": "",
+            "RESTAURANT_ID": "login-test",
+            "RESTAURANT_NAME": "Login Test Restaurant",
+            "OWNER_PASSWORD": "owner-test",
+            "KITCHEN_PASSWORD": "kitchen-test",
+            "BILLING_PASSWORD": "billing-test",
+            "PAYMENT_MODE": "simulation",
+            "APP_URL": "http://localhost:8501",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        secrets = patch.object(st, "secrets", {})
+        secrets.start()
+        self.addCleanup(secrets.stop)
+        st.cache_resource.clear()
+        self.addCleanup(st.cache_resource.clear)
+
+    def start(self):
+        at = AppTest.from_file(str(APP)).run(timeout=20)
+        self.assertFalse(at.exception)
+        self.assertEqual(at.selectbox[0].options, ["Owner", "Kitchen", "Billing"])
+        return at
+
+    @staticmethod
+    def sign_in(at, role, password):
+        at.selectbox[0].set_value(role)
+        at.text_input[0].set_value(password)
+        return at.button[0].click().run(timeout=20)
+
+    def test_reject_incorrect_password(self):
+        at = self.sign_in(self.start(), "Owner", "wrong-password")
+        self.assertFalse(at.exception)
+        self.assertEqual(at.error[0].value, "Incorrect credentials.")
+        self.assertNotIn("role", at.session_state)
+
+    def test_roles_and_signout(self):
+        expected = {
+            "Owner": ["Overview", "Menu & stock", "Tables & QR", "Branding", "Kitchen", "Billing", "Service bell"],
+            "Kitchen": ["Kitchen", "Service bell"],
+            "Billing": ["Billing", "Service bell"],
+        }
+        for role, pages in expected.items():
+            with self.subTest(role=role):
+                at = self.sign_in(self.start(), role, role.lower() + "-test")
+                self.assertFalse(at.exception)
+                self.assertEqual(at.session_state["role"], role)
+                self.assertEqual(at.sidebar.radio[0].options, pages)
+                self.assertFalse(any("sd-login-header" in m.value for m in at.markdown))
+                next(b for b in at.sidebar.button if b.label == "Sign out").click().run(timeout=20)
+                self.assertFalse(at.exception)
+                self.assertNotIn("role", at.session_state)
+                self.assertEqual(at.selectbox[0].label, "Staff role")
+
+    def test_markup_escape_and_bundled_background(self):
+        header = login_header({"name": "<script>alert(1)</script>", "tagline": "<b>Test</b>"})
+        self.assertNotIn("<script>", header)
+        self.assertIn("&lt;script&gt;", header)
+        self.assertIn("&lt;b&gt;Test&lt;/b&gt;", header)
+        css = login_styles()
+        self.assertIn("data:image/jpeg;base64,", css)
+        self.assertIn(":has(.st-key-sd_staff_login)", css)
+        self.assertIn("@media (max-width: 600px)", css)
+
+
+if __name__ == "__main__":
+    unittest.main()
