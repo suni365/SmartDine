@@ -133,34 +133,6 @@ def customer_group(db,t,render_photo,photo_credits):
         st.session_state.pop(stepkey,None)
         st.session_state.pop(prefix+"_individual",None)
         st.rerun()
-    if g["orders"]: st.subheader("Submitted orders")
-    for o in g["orders"]:
-        with st.container(border=True):
-            st.write(f"**Order {o['order_number']}** · #{o['id'][:8].upper()} · {o['status'].title()}")
-            for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
-            st.markdown(f"**Order {o['order_number']} total: {amount(o['total_paise'])}**")
-            if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
-                confirmkey=prefix+"_cancel_confirm_"+o["id"]
-                if st.session_state.get(confirmkey):
-                    st.warning("Cancel this entire order? Its items will be removed from your bill.")
-                    yes,no=st.columns(2)
-                    if yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"]):
-                        try:
-                            db.cancel_group_order(tid,g["join_code"],o["id"])
-                            st.session_state.pop(confirmkey,None)
-                            st.rerun()
-                        except RuleError as e: st.error(str(e))
-                    if no.button("Keep order",key=prefix+"_cancel_no_"+o["id"]):
-                        st.session_state.pop(confirmkey,None)
-                        st.rerun()
-                elif st.button("Cancel order",key=prefix+"_cancel_"+o["id"]):
-                    st.session_state[confirmkey]=True
-                    st.rerun()
-    if g.get("cancelled_orders"):
-        with st.expander("Cancelled orders (not charged)"):
-            for o in g["cancelled_orders"]:
-                st.caption(f"Order {o['order_number']} · #{o['id'][:8].upper()} · Cancelled")
-                for i in o["items"]: st.write(f"{i['qty']} × {i['name']}")
     if g["status"]=="OPEN":
         draftkey=prefix+"_draft_"+g["id"]
         noticekey=draftkey+"_sent"
@@ -201,10 +173,59 @@ def customer_group(db,t,render_photo,photo_credits):
                     st.session_state[noticekey]=True
                     st.rerun()
                 except RuleError as e: st.error(str(e))
+    live_group_panel(db,tid,g["join_code"],prefix,individual,g["status"])
+
+@st.fragment(run_every="5s")
+def live_group_panel(db,tid,code,prefix,individual,initial_status):
+    try:
+        g=db.group(tid,code)
+    except RuleError as e:
+        st.warning(str(e))
+        return
+    if g["status"]!=initial_status:
+        # A bill has been requested, reopened, paid or closed from another
+        # device. Rebuild the form once to reflect the authoritative state.
+        st.rerun()
+    st.caption("Kitchen status updates automatically every 5 seconds.")
+    if g["orders"]: st.subheader("Submitted orders")
+    for o in g["orders"]:
+        with st.container(border=True):
+            st.write(f"**Order {o['order_number']}** · #{o['id'][:8].upper()} · {o['status'].title()}")
+            for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+            st.markdown(f"**Order {o['order_number']} total: {amount(o['total_paise'])}**")
+            if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
+                confirmkey=prefix+"_cancel_confirm_"+o["id"]
+                if st.session_state.get(confirmkey):
+                    st.warning("Cancel this entire order? Its items will be removed from your bill.")
+                    yes,no=st.columns(2)
+                    if yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"]):
+                        try:
+                            db.cancel_group_order(tid,g["join_code"],o["id"])
+                            st.session_state.pop(confirmkey,None)
+                            st.rerun()
+                        except RuleError as e: st.error(str(e))
+                    if no.button("Keep order",key=prefix+"_cancel_no_"+o["id"]):
+                        st.session_state.pop(confirmkey,None)
+                        st.rerun()
+                elif st.button("Cancel order",key=prefix+"_cancel_"+o["id"]):
+                    st.session_state[confirmkey]=True
+                    st.rerun()
+    if g.get("cancelled_orders"):
+        with st.expander("Cancelled orders (not charged)"):
+            for o in g["cancelled_orders"]:
+                st.caption(f"Order {o['order_number']} · #{o['id'][:8].upper()} · Cancelled")
+                for i in o["items"]: st.write(f"{i['qty']} × {i['name']}")
+    if g["status"]=="OPEN":
         a,b=st.columns(2)
         a.metric("Your bill" if individual else "Current group subtotal",amount(g["total_paise"]))
         b.metric("Orders",len(g["orders"]))
-        st.caption("Running subtotal only. The final bill will include all non-cancelled orders once.")
+        st.caption("The number of guests does not determine the number of orders. All submitted, non-cancelled orders are counted once.")
+        if g["orders"]:
+            with st.expander("Review group bill" if not individual else "Review your bill"):
+                for o in g["orders"]:
+                    st.write(f"Order {o['order_number']} · {amount(o['total_paise'])}")
+                st.markdown(f"**Current total: {amount(g['total_paise'])}**")
+                st.caption("You can order again before requesting or paying the final bill.")
         st.subheader("Pay after dining")
         method=st.radio("Payment method",["Cash","Online (test only)"],horizontal=True,key=prefix+"_method")
         if st.button("Request final bill" if individual else "Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
@@ -216,9 +237,16 @@ def customer_group(db,t,render_photo,photo_credits):
         if g["payment_method"]=="CASH": st.info("Cash collection requested. Hand cash to staff; staff will confirm payment.")
         else:
             st.warning("Online payment simulation — no money is collected.")
-            if st.button("Simulate successful payment",key=prefix+"_simulate"):
-                try: db.simulate_group_payment(tid,g["join_code"]);st.rerun()
+            if st.button("Simulate successful payment",key=prefix+"_simulate_"+g["bill_request_id"]):
+                try: db.simulate_group_payment(tid,g["join_code"],g["bill_request_id"]);st.rerun()
                 except RuleError as e: st.error(str(e))
+        if st.button("Order again — reopen unpaid bill",key=prefix+"_reopen_"+g["bill_request_id"]):
+            try:
+                db.reopen_bill(tid,g["join_code"],g["bill_request_id"])
+                st.session_state[prefix+"_draft_"+g["id"]]=ident()
+                st.rerun()
+            except RuleError as e: st.error(str(e))
+        st.caption("Reopen only if payment has not been handed over or completed. A paid bill cannot be reopened.")
     elif g["status"]=="CLOSED" and not g["orders"]:
         st.info("This empty group was closed by staff.")
     else:
@@ -237,8 +265,8 @@ def staff_bills(db,r,day):
             st.markdown(f"**{'Current subtotal' if g['status']=='OPEN' else 'Final group total'}: {amount(g['total_paise'])}**")
             if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
                 st.warning("💵 CASH COLLECTION REQUESTED")
-                if st.button("Confirm cash received (demo)",key="cash_"+g["id"]):
-                    try: db.confirm_cash(r,g["id"]);st.rerun(scope="fragment")
+                if st.button("Confirm cash received (demo)",key="cash_"+g["id"]+"_"+g["bill_request_id"]):
+                    try: db.confirm_cash(r,g["id"],g["bill_request_id"]);st.rerun(scope="fragment")
                     except RuleError as e: st.error(str(e))
             elif g["status"]=="BILL_REQUESTED": st.info("Awaiting online test payment")
             if g["status"] in ("PAID","CLOSED"):

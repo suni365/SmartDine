@@ -122,3 +122,10 @@ CREATE TABLE IF NOT EXISTS dining_order_numbers (
  order_number INTEGER NOT NULL CHECK(order_number>0),
  UNIQUE(group_id,order_number)
 );
+
+-- Version the unpaid bill request so a stale cash-confirmation screen cannot
+-- collect a different bill after the group has reopened and ordered again.
+CREATE TABLE IF NOT EXISTS dining_bill_requests (
+ group_id TEXT PRIMARY KEY REFERENCES dining_groups(id),
+ request_id TEXT NOT NULL UNIQUE
+);
