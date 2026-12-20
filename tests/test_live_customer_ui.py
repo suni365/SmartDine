@@ -88,9 +88,10 @@ class LiveUI(unittest.TestCase):
             "SERVICE_REASONS": SERVICE_REASONS, "chime": chime, "receipt_pdf": receipt_pdf,
             "urlencode": urlencode, "base": "https://example.invalid/",
             "hero": lambda *args: None, "notice": lambda: None,
-            "install_checkout_guard": lambda: None, "details": lambda o: None,
+            "install_checkout_guard": lambda: None, "details": lambda o, *args: None,
             "order_badge": lambda o: None, "fail": lambda e: self.st.error(str(e)),
             "money": lambda p: str(p/100),
+            "status_badge": lambda status: None,
         }
         source = Path(__file__).resolve().parents[1]/"app.py"
         tree = ast.parse(source.read_text())
@@ -121,7 +122,11 @@ class LiveUI(unittest.TestCase):
 
     def test_dine_in_updates_without_customer_clicks(self):
         o = self.paid(self.table)
-        tick = self.open_paid(self.table, o)
+        # Legacy paid dine-in tickets are now viewed by their private tracking
+        # link, not the table URL (which correctly enters group onboarding).
+        self.ctx["track"](o["tracking_token"])
+        interval,tick=self.st.intervals["panel"]
+        self.assertEqual(interval,"5s")
         self.assertTrue(self.st.has("progress", "Current status: New"))
         for previous, expected in (("NEW","Preparing"), ("PREPARING","Ready"), ("READY","Served")):
             self.db.advance("cafe", o["id"], previous)
@@ -146,16 +151,45 @@ class LiveUI(unittest.TestCase):
                 self.assertTrue(self.st.has("markdown","Ready for collection!"))
         self.assertFalse(self.st.has("button","Call restaurant staff"))
 
-    def test_start_another_order_preserves_party_and_clears_tracking(self):
-        o = self.paid(self.table)
-        self.open_paid(self.table,o)
+    def test_start_another_takeaway_order_clears_tracking_and_starts_new_visit(self):
+        t=self.db.table(self.db.takeaway_point("cafe")["token"])
+        o=self.paid(t)
+        self.open_paid(t,o)
         self.st.clicks.add("return_from_paid_"+o["tracking_token"])
         with self.assertRaises(Rerun):
-            self.ctx["customer"](self.table)
+            self.ctx["customer"](t)
         self.assertNotIn("active_checkout",self.st.session_state)
         self.assertNotIn("order",self.st.query_params)
-        self.assertEqual(self.st.session_state.party,3)
+        self.assertEqual(self.st.session_state.party,1)
+        self.assertNotEqual(self.st.session_state.visit,o["visit_id"])
         self.assertNotEqual(self.st.session_state.checkout_request,o["id"])
+
+    def test_unpaid_group_tracking_polls_and_never_offers_separate_payment(self):
+        from dining import DiningStore
+        db=DiningStore(path=self.db.path)
+        self.ctx["db"]=db
+        tid=self.table["id"]
+        db.set_capacity("cafe",tid,4)
+        g=db.create_group(tid,"cafe",4,ident())
+        m=db.menu("cafe")[0]
+        o=db.submit_group_order(tid,g["join_code"],{m["id"]:1},ident())
+        self.ctx["track"](o["tracking_token"])
+        interval,tick=self.st.intervals["panel"]
+        self.assertEqual(interval,"5s")
+        self.assertTrue(self.st.has("progress","Current status: New"))
+        self.assertFalse(self.st.has("button","Simulate payment success"))
+        db.advance("cafe",o["id"],"NEW")
+        self.st.events.clear()
+        tick()
+        self.assertTrue(self.st.has("progress","Current status: Preparing"))
+        o2=db.submit_group_order(tid,g["join_code"],{m["id"]:1},ident())
+        self.ctx["track"](o2["tracking_token"])
+        tick=self.st.intervals["panel"][1]
+        db.cancel_group_order(tid,g["join_code"],o2["id"])
+        self.st.events.clear()
+        tick()
+        self.assertTrue(self.st.has("info","No payment is due"))
+        self.assertFalse(self.st.has("button","Simulate payment success"))
 
     def test_order_history_refresh_and_no_cart_mutation(self):
         o=self.paid(self.table)

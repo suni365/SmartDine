@@ -268,7 +268,7 @@ class Store:
 
     def order(self,k):
         with self.tx() as c:
-            o=self.one(c,"SELECT o.*,t.label,t.token AS table_token, p.collection_token FROM orders o JOIN dining_tables t ON o.table_id=t.id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.tracking_token=?",(k,))
+            o=self.one(c,"SELECT o.*,t.label,t.token AS table_token, p.collection_token,l.group_id FROM orders o JOIN dining_tables t ON o.table_id=t.id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id WHERE o.tracking_token=?",(k,))
             if o:
                 o["checkout_closed"]=bool(self.one(c,"SELECT order_id FROM closed_checkouts WHERE order_id=?",(o["id"],)))
                 if self.one(c,"SELECT order_id FROM cancelled_group_orders WHERE order_id=?",(o["id"],)):
@@ -310,15 +310,18 @@ class Store:
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),o["id"],"NEW",ts))
     def paid_orders(self,r,day=None,active=False):
         with self.tx() as c:
-            sql="SELECT o.*,t.label, p.collection_token FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.restaurant_id=? AND o.payment_status='PAID'"
-            params=[r]
-            if day: sql+=" AND business_date=?";params.append(day)
-            if active: sql+=" AND status<>'SERVED'"
-            orders=self.rows(c,sql+" ORDER BY created_at DESC",params)
-            for o in orders:
-                self._order_label(o)
-                o["items"]=self._order_items(c,o["id"])
-            return orders
+            return self._paid_orders(c,r,day,active)
+
+    def _paid_orders(self,c,r,day=None,active=False):
+        sql="SELECT o.*,t.label, p.collection_token FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id WHERE o.restaurant_id=? AND o.payment_status='PAID'"
+        params=[r]
+        if day: sql+=" AND business_date=?";params.append(day)
+        if active: sql+=" AND status<>'SERVED'"
+        orders=self.rows(c,sql+" ORDER BY created_at DESC",params)
+        for o in orders:
+            self._order_label(o)
+            o["items"]=self._order_items(c,o["id"])
+        return orders
     def advance(self,r,oid,expected):
         if expected not in STAGES[:-1]: raise RuleError("Order cannot advance.")
         dest=STAGES[STAGES.index(expected)+1]
@@ -342,7 +345,9 @@ class Store:
         values={x["business_date"]:x["revenue"] for x in rows}
         return [{"Date":(start+timedelta(days=i)).isoformat(),"Test revenue (INR)":values.get((start+timedelta(days=i)).isoformat(),0)/100} for i in range(days)]
     def stats(self,r,day):
-        orders=self.paid_orders(r,day)
+        return self._stats_from_orders(self.paid_orders(r,day))
+
+    def _stats_from_orders(self,orders):
         visits, dishes={},{}
         for o in orders:
             visits[o["visit_id"]]=max(o["party_size"],visits.get(o["visit_id"],0))

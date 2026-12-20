@@ -167,3 +167,32 @@ This is a simplified dining-group menu, not a complete mobile UX regression
 test; browser testing, PostgreSQL integration testing, tax invoicing, real
 payment integration, and restaurant operational/security validation remain
 necessary. No allergen-free preparation is guaranteed.
+
+### Verify the V2.6 live-status, cancellation and owner reconciliation changes
+
+Use an isolated demo database or a dedicated staging Supabase project. Do not
+test cancellations or payment simulations against production orders.
+
+1. Join one family from two phone sessions; submit three distinct tickets. In
+   Kitchen advance one ticket through New, Preparing, Ready and Served. The
+   customer's bottom Live order status panel should refresh within roughly
+   five seconds while the tab is active; its last-checked time should change.
+2. Cancel a separate, still-unacknowledged New ticket on one phone. Confirm the
+   ticket is marked cancelled, stock is restored once, the group subtotal drops
+   by precisely the ticket amount, and the other phone and kitchen agree.
+   Acknowledged, preparing, served or paid tickets cannot be customer-cancelled.
+3. In Overview and Billing, check collected (selected date), outstanding (all
+   live open groups), and cancelled (selected date, excluded from both amounts).
+   Outstanding records include item names, quantities, kitchen state and bill
+   state even before payment. Cancelled tickets remain visible as audit history.
+4. Serve the remaining tickets, request the group bill, and confirm demo cash
+   payment. The outstanding amount becomes zero, collected revenue increases
+   once by the remaining group total, and cancelled orders are not charged.
+   Repeating the confirmation must not duplicate revenue.
+5. Test the service bell with an actual audible staff browser and speakers,
+   allow autoplay if requested, and acknowledge the request to stop the alarm.
+
+Automated tests: `python -m unittest discover -s tests -v` and
+`python -m unittest test_dining -v`. Local tests use isolated SQLite; the real
+mobile browser timer, audible playback, and Supabase connectivity still need
+staging verification.
