@@ -17,6 +17,7 @@ from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, id
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
 from login_presentation import login_styles, login_header, login_features
 from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
+from analytics_presentation import analytics_styles, analytics_header, sales_summary, sales_chart, stock_summary, stock_row
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -753,25 +754,35 @@ def overview():
         st.bar_chart(data,x="Dish",y="Quantity",color="#087F70")
         report_table(data)
     else: st.info("No paid test orders for this date yet.")
-    st.subheader("Seven-day sales trend")
-    trend=db.revenue_trend(rid,d,7)
-    st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)",color="#2455B5")
-    st.subheader("Order activity")
-    if s["records"]:
-        activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
-        report_table(activity)
-        st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
+    st.markdown(analytics_styles(),unsafe_allow_html=True)
+    with st.container(key="sd_sales"):
+        trend=db.revenue_trend(rid,d,7)
+        st.markdown(analytics_header("Seven-day sales trend",f"Simulated collections · 7 days ending {d}","sales"),unsafe_allow_html=True)
+        st.markdown(sales_summary(trend),unsafe_allow_html=True)
+        st.altair_chart(sales_chart(trend),theme=None,use_container_width=True)
+        st.caption("Gold bar: selected date · Hover over a bar for the exact daily amount")
+        if not any(row["Test revenue (INR)"] for row in trend):
+            st.info("No paid test sales in this period.")
+        with st.expander("View exact daily sales"):
+            report_table(trend)
+    with st.container(key="sd_order_activity"):
+        st.subheader("Order activity")
+        if s["records"]:
+            activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
+            report_table(activity)
+            st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
+        else: st.info("No paid orders for this date.")
     stock=db.menu(rid)
     low=sorted((m for m in stock if m["stock"]<=5),key=lambda m:m["stock"])
-    st.subheader("Low-stock alerts")
-    for m in low:
-        empty=m["stock"]==0
-        tone="critical" if empty else "warning"
-        label="OUT OF STOCK" if empty else "LOW STOCK"
-        name=html.escape(str(m["name"]))
-        qty=int(m["stock"])
-        st.markdown(f'<div class="sd-stock-alert sd-stock-{tone}" role="status"><span class="sd-stock-dot" aria-hidden="true"></span><div><strong>{label}</strong><div>{name}</div></div><b>{qty} portions</b></div>',unsafe_allow_html=True)
-    if not low: st.success("No low-stock alerts.")
+    with st.container(key="sd_stock"):
+        st.markdown(analytics_header("Low-stock alerts","Current stock · 5 portions or fewer","stock"),unsafe_allow_html=True)
+        st.markdown(stock_summary(low),unsafe_allow_html=True)
+        for m in low:
+            st.markdown(stock_row(m),unsafe_allow_html=True)
+        if not low: st.success("No low-stock alerts.")
+        if st.button("Open Menu & stock",key="analytics_open_stock",use_container_width=True):
+            st.session_state["staff_workspace_next"]="Menu & stock"
+            st.rerun()
 
 
 def staff_service_panel():
