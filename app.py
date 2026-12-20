@@ -15,6 +15,7 @@ from dining import DiningStore
 from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
+from login_presentation import login_styles, login_header, login_features
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -687,23 +688,29 @@ def customer(t):
             st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
 
 def staff_login():
+    if not st.session_state.get("role"):
+        st.markdown(login_styles(), unsafe_allow_html=True)
+        with st.container(key="sd_staff_login"):
+            brand=db.branding(rid) or {"name":rname,"tagline":"","logo_b64":""}
+            st.markdown(login_header(brand), unsafe_allow_html=True)
+            notice()
+            with st.form("staff_login"):
+                role=st.selectbox("Staff role",list(creds))
+                password=st.text_input("Password",type="password",placeholder="Enter your password")
+                ok=st.form_submit_button("Sign in",type="primary",use_container_width=True)
+            if ok:
+                if hmac.compare_digest(password.encode(),creds[role].encode()):
+                    st.session_state.role=role;st.rerun()
+                else: st.error("Incorrect credentials.")
+            if demo:
+                st.caption("Local demo credentials: owner-demo / kitchen-demo / billing-demo.")
+                tables=db.tables(rid)
+                if tables:
+                    st.link_button("Explore demo customer menu",base+"?"+urlencode({"table":tables[0]["token"]}))
+            st.markdown(login_features(), unsafe_allow_html=True)
+        st.stop()
     hero("Restaurant command centre.","Operations, insights and service in sync.")
     notice()
-    if not st.session_state.get("role"):
-        with st.form("staff_login"):
-            role=st.selectbox("Staff role",list(creds))
-            password=st.text_input("Password",type="password")
-            ok=st.form_submit_button("Sign in",type="primary")
-        if ok:
-            if hmac.compare_digest(password.encode(),creds[role].encode()):
-                st.session_state.role=role;st.rerun()
-            else: st.error("Incorrect credentials.")
-        if demo:
-            st.caption("Local demo credentials: owner-demo / kitchen-demo / billing-demo.")
-            tables=db.tables(rid)
-            if tables:
-                st.link_button("Explore demo customer menu",base+"?"+urlencode({"table":tables[0]["token"]}))
-        st.stop()
     role=st.session_state.role
     st.sidebar.caption("SIGNED IN AS "+role.upper())
     if st.sidebar.button("Sign out"):
