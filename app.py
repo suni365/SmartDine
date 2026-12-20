@@ -16,6 +16,7 @@ from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
 from login_presentation import login_styles, login_header, login_features
+from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -709,29 +710,43 @@ def staff_login():
                     st.link_button("Explore demo customer menu",base+"?"+urlencode({"table":tables[0]["token"]}))
             st.markdown(login_features(), unsafe_allow_html=True)
         st.stop()
-    hero("Restaurant command centre.","Operations, insights and service in sync.")
-    notice()
     role=st.session_state.role
     st.sidebar.caption("SIGNED IN AS "+role.upper())
     if st.sidebar.button("Sign out"):
-        del st.session_state.role;st.rerun()
+        del st.session_state.role
+        st.session_state.pop("staff_workspace",None)
+        st.session_state.pop("staff_workspace_next",None)
+        st.rerun()
     pages={"Owner":["Overview","Menu & stock","Tables & QR","Branding","Kitchen","Billing","Service bell"],"Kitchen":["Kitchen","Service bell"],"Billing":["Billing","Service bell"]}[role]
-    return st.sidebar.radio("Workspace",pages)
+    next_page=st.session_state.pop("staff_workspace_next",None)
+    if next_page in pages:
+        st.session_state["staff_workspace"]=next_page
+    page=st.sidebar.radio("Workspace",pages,key="staff_workspace")
+    if page!="Overview":
+        hero("Restaurant command centre.","Operations, insights and service in sync.")
+        notice()
+    return page
 
 @st.fragment(run_every="5s")
 def overview():
+    st.markdown(dashboard_styles(),unsafe_allow_html=True)
+    with st.container(key="sd_performance"):
+        brand=db.branding(rid) or {"name":rname,"logo_b64":""}
+        st.markdown(performance_header(brand),unsafe_allow_html=True)
+        notice()
+        d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
+        s=db.stats(rid,d)
+        st.markdown(performance_cards(s,money),unsafe_allow_html=True)
+        st.caption("Includes one estimated guest per takeaway visit · refreshed every 5 seconds")
     staff_service_panel()
-    st.subheader("Daily performance")
-    d=st.date_input("Business date (India)",date.fromisoformat(today()),key="report_date").isoformat()
-    s=db.stats(rid,d)
-    cols=st.columns(2)
-    kpi(cols[0],"Test revenue",money(s["revenue"]),"teal")
-    kpi(cols[1],"Paid orders",s["orders"],"blue")
-    cols=st.columns(2)
-    kpi(cols[0],"Guests (estimated)",s["customers"],"purple")
-    kpi(cols[1],"Items ordered",s["items"],"amber")
-    st.caption(f'{s["visits"]} paid visits · Includes one estimated guest per takeaway visit · refreshed every 5 seconds')
-    revenue_channels(s["records"])
+    with st.container(key="sd_feature_shortcuts"):
+        st.subheader("Smarter service. Simplified operations.")
+        for col,(title,description,target,photo) in zip(st.columns(3),FEATURES):
+            with col:
+                st.markdown(feature_card(title,description,photo),unsafe_allow_html=True)
+                if st.button("Open "+title,key="feature_"+photo,use_container_width=True):
+                    st.session_state["staff_workspace_next"]=target
+                    st.rerun()
     if s["dishes"]:
         data=pd.DataFrame(sorted(s["dishes"].items(),key=lambda x:-x[1]),columns=["Dish","Quantity"])
         st.subheader("Popular dishes")
@@ -741,10 +756,6 @@ def overview():
     st.subheader("Seven-day sales trend")
     trend=db.revenue_trend(rid,d,7)
     st.bar_chart(pd.DataFrame(trend),x="Date",y="Test revenue (INR)",color="#2455B5")
-    if s["orders"]:
-        c=st.columns(2)
-        kpi(c[0],"Average test order",money(round(s["revenue"]/s["orders"])),"navy")
-        kpi(c[1],"Top dish",max(s["dishes"],key=s["dishes"].get) if s["dishes"] else "—","purple")
     st.subheader("Order activity")
     if s["records"]:
         activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
