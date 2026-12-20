@@ -18,6 +18,7 @@ from presentation import encode_image, chime, receipt_pdf, instruction_groups
 from login_presentation import login_styles, login_header, login_features
 from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
 from analytics_presentation import analytics_styles, analytics_header, sales_summary, sales_chart, stock_summary, stock_row
+from order_activity_presentation import activity_styles, activity_header, activity_summary, activity_filter, order_cards, LABELS
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -765,11 +766,18 @@ def overview():
             st.info("No paid test sales in this period.")
         with st.expander("View exact daily sales"):
             report_table(trend)
+    st.markdown(activity_styles(),unsafe_allow_html=True)
     with st.container(key="sd_order_activity"):
-        st.subheader("Order activity")
-        if s["records"]:
-            activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in s["records"]]
-            report_table(activity)
+        records=s["records"]
+        st.markdown(activity_header(d,len(records)),unsafe_allow_html=True)
+        st.markdown(activity_summary(records),unsafe_allow_html=True)
+        if records:
+            choice=st.selectbox("Filter by order status",["All statuses",*LABELS.values()],key="activity_status")
+            filtered=activity_filter(records,choice)
+            if filtered:
+                st.markdown(order_cards(filtered,money,status_text,channel_name),unsafe_allow_html=True)
+            else: st.info("No paid orders match this status.")
+            activity=[{"Table":o["label"],"Order type":channel_name(o["order_type"]),"Ordered items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Status":status_text(o),"Amount":money(o["total_paise"]),"Order reference":o["id"][:8].upper()} for o in records]
             st.download_button("Download daily order activity",pd.DataFrame(activity).to_csv(index=False),file_name=f"order-activity-{d}.csv",mime="text/csv")
         else: st.info("No paid orders for this date.")
     stock=db.menu(rid)
