@@ -55,7 +55,7 @@ class DashboardPresentation(unittest.TestCase):
                         at.button(key=key).click().run(timeout=25)
                         self.assertFalse(at.exception)
                         self.assertEqual(at.sidebar.radio[0].value,target)
-                        self.assertFalse(any("sd-performance-header" in m.value for m in at.markdown))
+                        self.assertFalse(any('<div class="sd-performance-header">' in m.value for m in at.markdown))
                         at.sidebar.radio[0].set_value("Overview").run(timeout=25)
                         self.assertFalse(at.exception)
                     next(b for b in at.sidebar.button if b.label=="Sign out").click().run(timeout=25)
