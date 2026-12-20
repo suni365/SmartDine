@@ -107,6 +107,23 @@ class DiningStore(Store):
             g=self._group(c,tid,code)
             return self._with_orders(c,g)
 
+    def _ticket_numbers(self,c,gid,persist=False):
+        """Stable per-group sequence, including cancelled and older orders.
+
+        Existing records without numbers get deterministic display positions;
+        persist them under the group lock before allocating the next ticket.
+        """
+        rows=self.rows(c,"SELECT o.id,n.order_number FROM orders o LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN cancelled_group_orders x ON x.order_id=o.id LEFT JOIN dining_order_numbers n ON n.order_id=o.id WHERE l.group_id=? OR x.group_id=? ORDER BY o.created_at,o.id",(gid,gid))
+        numbers={o["id"]:o["order_number"] for o in rows if o["order_number"] is not None}
+        last=max(numbers.values(),default=0)
+        for o in rows:
+            if o["id"] not in numbers:
+                last+=1
+                numbers[o["id"]]=last
+                if persist:
+                    self.q(c,"INSERT INTO dining_order_numbers VALUES (?,?,?)",(o["id"],gid,last))
+        return numbers
+
     def _with_orders(self,c,g):
         g["orders"]=self.rows(c,"SELECT o.*,a.acknowledged_at FROM orders o JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
         for o in g["orders"]: o["items"]=self._order_items(c,o["id"])
@@ -114,6 +131,11 @@ class DiningStore(Store):
         for o in g["cancelled_orders"]:
             o["status"]="CANCELLED"
             o["items"]=self._order_items(c,o["id"])
+        numbers=self._ticket_numbers(c,g["id"])
+        for o in g["orders"]+g["cancelled_orders"]:
+            o["order_number"]=numbers[o["id"]]
+        g["orders"].sort(key=lambda o:o["order_number"])
+        g["cancelled_orders"].sort(key=lambda o:o["order_number"])
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
         return g
 
@@ -137,6 +159,8 @@ class DiningStore(Store):
                 if prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment}: raise RuleError("Request already used for another order.")
                 return prev
             if g["status"]!="OPEN": raise RuleError("This group's bill is already requested or paid.")
+            numbers=self._ticket_numbers(c,g["id"],persist=True)
+            ticket=max(numbers.values(),default=0)+1
             items=[]
             for mid,qty in sorted(cart.items()):
                 m=self.one(c,"SELECT * FROM menu WHERE id=? AND restaurant_id=? AND active=1",(mid,g["restaurant_id"]))
@@ -149,6 +173,7 @@ class DiningStore(Store):
                 for n,note in enumerate(notes,1):
                     if note.strip(): self.q(c,"INSERT INTO order_item_instructions VALUES (?,?,?,?)",(request_id,mid,n,note.strip()))
             self.q(c,"INSERT INTO dining_group_orders VALUES (?,?)",(request_id,g["id"]))
+            self.q(c,"INSERT INTO dining_order_numbers VALUES (?,?,?)",(request_id,g["id"],ticket))
             self.q(c,"INSERT INTO order_allergies(order_id,allergies,comment) VALUES (?,?,?)",(request_id,allergies,comment))
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),request_id,"NEW",now()))
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
@@ -226,11 +251,21 @@ class DiningStore(Store):
     def kitchen_orders(self,r):
         with self.tx() as c:
             orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
+            numbers={}
             for o in orders:
+                gid=o.get("group_id")
+                if gid:
+                    if gid not in numbers: numbers[gid]=self._ticket_numbers(c,gid)
+                    o["order_number"]=numbers[gid][o["id"]]
                 self._order_label(o)
                 o["items"]=self._order_items(c,o["id"])
                 o["allergies"]=json.loads(o["allergies"] or "[]")
             return orders
+
+    def kitchen_group_totals(self,r):
+        """One subtotal per dining group, including served tickets, never cancelled ones."""
+        with self.tx() as c:
+            return self.rows(c,"SELECT g.id,g.status,t.label,f.code AS family_number,COUNT(o.id) AS order_count,SUM(o.total_paise) AS total_paise FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id JOIN dining_group_orders l ON l.group_id=g.id JOIN orders o ON o.id=l.order_id LEFT JOIN family_invites f ON f.group_id=g.id WHERE g.restaurant_id=? AND g.status IN ('OPEN','BILL_REQUESTED') GROUP BY g.id,g.status,t.label,f.code ORDER BY t.label,g.id",(r,))
 
     def acknowledge_allergy(self,r,oid):
         with self.tx(True) as c:

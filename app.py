@@ -250,7 +250,7 @@ def styled_tables(data):
     frame=pd.DataFrame(data)
     return frame.style.set_properties(subset=["Table"],**{"background-color":"#9a3412","color":"#ffffff","font-weight":"bold"}) if "Table" in frame.columns else frame
 
-def details(o):
+def details(o,total_label="Total"):
     parts=[]
     for i in o["items"]:
         parts.append(f'<div class="sd-receipt-row"><span>{html.escape(str(i["qty"]))} × {html.escape(i["name"])}</span><span>{html.escape(money(i["qty"]*i["unit_paise"]))}</span></div>')
@@ -259,7 +259,7 @@ def details(o):
             instructions="".join(f'<div>{qty} portion(s): {html.escape(note)}</div>' for qty,note in groups)
             parts.append('<div class="sd-preferences"><strong>Special cooking instructions</strong>'+instructions+'</div>')
     rows="".join(parts)
-    st.markdown(f'<div class="sd-receipt">{rows}<div class="sd-receipt-total"><span>Total</span><span>{html.escape(money(o["total_paise"]))}</span></div></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="sd-receipt">{rows}<div class="sd-receipt-total"><span>{html.escape(total_label)}</span><span>{html.escape(money(o["total_paise"]))}</span></div></div>',unsafe_allow_html=True)
 
 def status_text(o):
     if o.get("order_type")=="TAKEAWAY":
@@ -867,10 +867,11 @@ def kitchen():
         st.caption("If your browser blocks automatic sound, press Play. Keep this tab open.")
     st.markdown(process_steps([("New orders","Review order and dietary requirements",sum(o["status"]=="NEW" for o in orders)),("Preparing","Kitchen preparing food",sum(o["status"]=="PREPARING" for o in orders)),("Ready","Serve or hand over for pickup",sum(o["status"]=="READY" for o in orders))]),unsafe_allow_html=True)
     if not orders: st.info("No active orders. New orders will appear automatically.")
-    for o in sorted(orders,key=lambda x:x["created_at"]):
+    for o in sorted(orders,key=lambda x:(x["created_at"],x.get("group_id") or x["id"],x.get("order_number",0))):
         with st.container(border=True,key="sd_kitchen_card_"+o["status"].lower()+"_"+o["id"]):
             order_badge(o)
-            st.markdown(f'### Order #{o["id"][:8].upper()}')
+            ticket=f"Order {o['order_number']} · " if o.get("order_number") else ""
+            st.markdown(f'### {ticket}#{o["id"][:8].upper()}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
             if o.get("group_id"):
                 st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
@@ -884,12 +885,22 @@ def kitchen():
                         except Exception as e: fail(e)
                     continue
                 st.caption("Staff acknowledged; not a guarantee of allergen-free preparation.")
-            details(o)
+            details(o,"Order total")
             next_status=STAGES[STAGES.index(o["status"])+1]
             with st.container(key="kitchen_"+o["status"].lower()+"_"+o["id"]):
                 if st.button({"PREPARING":"Start preparing","READY":"Mark ready","SERVED":"Mark collected" if o["order_type"]=="TAKEAWAY" else "Mark served"}[next_status],key="advance_"+o["id"],type="primary"):
                     try: db.advance(rid,o["id"],o["status"]);st.rerun(scope="fragment")
                     except Exception as e: fail(e)
+
+    group_totals=db.kitchen_group_totals(rid)
+    if group_totals:
+        st.markdown(section_header("Dining group totals","Separate from kitchen tickets · Includes served orders, excludes cancellations"),unsafe_allow_html=True)
+        for g in group_totals:
+            with st.container(border=True):
+                ref=" · Family "+g["family_number"] if g.get("family_number") else ""
+                st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**{ref}")
+                caption="Final group bill" if g["status"]=="BILL_REQUESTED" else "Current group subtotal"
+                st.write(f"{g['order_count']} order(s) · {caption}: {money(g['total_paise'])}")
 
 @st.fragment(run_every="5s")
 def billing():

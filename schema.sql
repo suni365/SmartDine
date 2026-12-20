@@ -114,3 +114,11 @@ CREATE TABLE IF NOT EXISTS family_join_limits (
  window_start BIGINT NOT NULL,
  failures INTEGER NOT NULL CHECK(failures>=0)
 );
+
+-- Stable, non-reused ticket numbers within a dining group.
+CREATE TABLE IF NOT EXISTS dining_order_numbers (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id),
+ group_id TEXT NOT NULL REFERENCES dining_groups(id),
+ order_number INTEGER NOT NULL CHECK(order_number>0),
+ UNIQUE(group_id,order_number)
+);
