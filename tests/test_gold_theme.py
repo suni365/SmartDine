@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 from dining import DiningStore
 from store import SERVICE_REASONS
 from gold_theme import gold_theme_styles
-from staff_presentation import workspace_styles, workspace_header
+from staff_presentation import WORKSPACES, workspace_styles, workspace_header
 
 APP=Path(__file__).resolve().parents[1]/"app.py"
 
@@ -22,6 +22,15 @@ class GoldTheme(unittest.TestCase):
         self.assertIn("sd-art-branding",workspace_header("Branding",{"name":"Cafe"}))
         self.assertIn("sd-art-service",workspace_header("Service bell",{"name":"Cafe"}))
         self.assertEqual(workspace_styles().count("data:image/jpeg;base64,"),2)
+
+    def test_service_bell_gradient_shared_by_all_module_headings(self):
+        css=gold_theme_styles()
+        self.assertIn("--sd-service-heading:linear-gradient(110deg,#314b29,#17604b)",css)
+        for selector in (".hero",".sd-workspace-hero",".sd-workspace-section",".sd-performance-header",".sd-analytics-heading",".sd-order-header"):
+            self.assertIn("body "+selector,css)
+        self.assertIn("background:var(--sd-service-heading)",css)
+        for page in WORKSPACES:
+            self.assertIn('class="sd-workspace-hero"',workspace_header(page,{"name":"Cafe"}))
 
     def test_branding_and_service_actions(self):
         with tempfile.TemporaryDirectory() as directory:

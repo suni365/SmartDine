@@ -1,5 +1,7 @@
 """Streamlit development UI for dine-in groups."""
+from pathlib import Path
 import streamlit as st
+from staff_presentation import section_header
 from dining import ALLERGENS
 from store import ident, RuleError
 
@@ -32,34 +34,59 @@ def customer_group(db,t):
                         if g["status"]=="CLOSED": raise RuleError("This group has already checked out.")
                         st.session_state[codekey]=g["join_code"]
                         st.session_state[stepkey]="menu"
+                        st.session_state[prefix+"_individual"]=False
                         st.rerun()
                     except RuleError as e: st.error(str(e))
                 if st.button("Back to start",key=prefix+"_back",use_container_width=True):
                     st.session_state.pop(stepkey,None)
                     st.rerun()
                 return
-            st.markdown('<div class="sd-dining-step">Step 1 of 3</div>',unsafe_allow_html=True)
-            st.subheader("How many people are dining?")
             s=db.seats(tid)
             available=max(0,s["capacity"]-s["occupied"])
-            if not s["capacity"]:
-                st.warning("Ask staff to configure table seating.")
-            elif not available:
-                st.info("This table is full. Join your existing family below or ask staff for assistance.")
-            else:
-                party=st.selectbox("Number of people",list(range(1,available+1)),index=None,
-                                   placeholder="Select number of people",key=prefix+"_party")
-                if party is not None:
-                    if st.button("Start dining",key=prefix+"_start",type="primary",use_container_width=True):
+            if st.session_state.get(stepkey)=="party":
+                st.subheader("How many people are dining?")
+                if available>=2:
+                    party=st.selectbox("Number of people",list(range(2,available+1)),index=None,
+                                       placeholder="Select number of people",key=prefix+"_party")
+                    if party is not None and st.button("Start dining",key=prefix+"_start",type="primary",use_container_width=True):
                         try:
                             req=st.session_state.setdefault(prefix+"_create_id",ident())
                             g=db.create_group(tid,t["restaurant_id"],party,req)
                             st.session_state[codekey]=g["join_code"]
                             st.session_state[stepkey]="family"
+                            st.session_state[prefix+"_individual"]=False
                             st.session_state.pop(prefix+"_create_id",None)
                             st.rerun()
                         except RuleError as e: st.error(str(e))
-            st.divider()
+                else:
+                    st.info("Not enough free seats for a new family group. Ask staff for assistance.")
+                if st.button("Back to start",key=prefix+"_back",use_container_width=True):
+                    st.session_state.pop(stepkey,None)
+                    st.session_state.pop(prefix+"_create_id",None)
+                    st.rerun()
+                return
+            st.subheader("Welcome! How would you like to order?")
+            photo=Path(__file__).resolve().parent/"assets"/"restaurant-login.jpg"
+            if photo.is_file():
+                st.image(str(photo),use_container_width=True)
+            if not s["capacity"]:
+                st.warning("Ask staff to configure table seating.")
+            elif not available:
+                st.info("This table is full. Join your existing family below or ask staff for assistance.")
+            if st.button("Individual order",key=prefix+"_individual_start",type="primary",use_container_width=True,disabled=available<1):
+                try:
+                    req=st.session_state.setdefault(prefix+"_create_id",ident())
+                    g=db.create_group(tid,t["restaurant_id"],1,req)
+                    st.session_state[codekey]=g["join_code"]
+                    st.session_state[stepkey]="menu"
+                    st.session_state[prefix+"_individual"]=True
+                    st.session_state.pop(prefix+"_create_id",None)
+                    st.rerun()
+                except RuleError as e: st.error(str(e))
+            if st.button("Family / Group order",key=prefix+"_family_path",use_container_width=True,disabled=available<2):
+                st.session_state[stepkey]="party"
+                st.session_state.pop(prefix+"_create_id",None)
+                st.rerun()
             if st.button("Join an existing family",key=prefix+"_join_path",use_container_width=True):
                 st.session_state[stepkey]="join"
                 st.rerun()
@@ -70,6 +97,7 @@ def customer_group(db,t):
         if st.button("Return to table",key=prefix+"_return"):
             st.session_state.pop(codekey,None)
             st.session_state.pop(stepkey,None)
+            st.session_state.pop(prefix+"_individual",None)
             st.rerun()
         return
     if st.session_state.get(stepkey)=="family":
@@ -83,17 +111,22 @@ def customer_group(db,t):
                 st.session_state[stepkey]="menu"
                 st.rerun()
         return
-    st.markdown('<div class="sd-dining-step">Step 3 of 3 · Dining</div>',unsafe_allow_html=True)
-    st.caption(f"Dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
-    with st.expander("Show family number"):
-        st.code(g["join_code"],language=None)
+    individual=st.session_state.get(prefix+"_individual",False)
+    st.markdown('<div class="sd-dining-step">Dining</div>',unsafe_allow_html=True)
+    if individual:
+        st.caption("Individual order · Separate bill")
+    else:
+        st.caption(f"Dining group #{g['id'][:8].upper()} · {g['party_size']} guests")
+        with st.expander("Show family number"):
+            st.code(g["join_code"],language=None)
     if st.button("Refresh orders",key=prefix+"_refresh"): st.rerun()
-    if st.button("Leave this group on this phone",key=prefix+"_leave"):
+    if st.button("Leave this dining session" if individual else "Leave this group on this phone",key=prefix+"_leave"):
         st.session_state.pop(codekey,None)
         st.session_state.pop(stepkey,None)
+        st.session_state.pop(prefix+"_individual",None)
         st.rerun()
     a,b=st.columns(2)
-    a.metric("Group bill",amount(g["total_paise"]))
+    a.metric("Your bill" if individual else "Group bill",amount(g["total_paise"]))
     b.metric("Orders",len(g["orders"]))
     for o in g["orders"]:
         with st.container(border=True):
@@ -102,7 +135,7 @@ def customer_group(db,t):
             if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
                 confirmkey=prefix+"_cancel_confirm_"+o["id"]
                 if st.session_state.get(confirmkey):
-                    st.warning("Cancel this entire order? Its items will be removed from the group bill.")
+                    st.warning("Cancel this entire order? Its items will be removed from your bill.")
                     yes,no=st.columns(2)
                     if yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"]):
                         try:
@@ -145,7 +178,7 @@ def customer_group(db,t):
             except RuleError as e: st.error(str(e))
         st.subheader("Pay after dining")
         method=st.radio("Payment method",["Cash","Online (test only)"],horizontal=True,key=prefix+"_method")
-        if st.button("Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
+        if st.button("Request final bill" if individual else "Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
             try: db.request_bill(tid,g["join_code"],"CASH" if method=="Cash" else "ONLINE_TEST");st.rerun()
             except RuleError as e: st.error(str(e))
         st.caption("The bill becomes available once all orders are served.")
@@ -163,7 +196,7 @@ def customer_group(db,t):
         st.download_button("Download group demo receipt",receipt(g),file_name="group-receipt.txt",key=prefix+"_receipt")
 
 def staff_bills(db,r,day):
-    st.subheader("Dining groups · bills and seat clearance")
+    st.markdown(section_header("Dining groups · bills and seat clearance"),unsafe_allow_html=True)
     for g in db.staff_groups(r,day):
         with st.container(border=True):
             st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**")

@@ -94,6 +94,7 @@ class GuidedDining(unittest.TestCase):
                     self.assertFalse(phone.exception)
                     self.assertNotIn("Start dining",[b.label for b in phone.button])
                     self.assertNotIn("Choose your food",[h.value for h in phone.subheader])
+                    phone.button(key=prefix+"_family_path").click().run(timeout=25)
                     phone.selectbox(key=prefix+"_party").set_value(2).run(timeout=25)
                     phone.button(key=prefix+"_start").click().run(timeout=25)
                     self.assertFalse(phone.exception)
@@ -120,6 +121,48 @@ class GuidedDining(unittest.TestCase):
                     self.assertFalse(phone.exception)
                     self.assertEqual(db.group(t["id"],code)["total_paise"],0)
                     self.assertEqual(db.kitchen_orders("flow-test"),[])
+            finally:
+                st.cache_resource.clear()
+                os.chdir(previous)
+
+    def test_individual_order_has_separate_bill_and_cancellation(self):
+        with tempfile.TemporaryDirectory() as d:
+            previous=Path.cwd()
+            try:
+                os.chdir(d)
+                with patch.dict(os.environ,{"SMARTDINE_V2_DEV_DATABASE_URL":"","RESTAURANT_ID":"solo-test","RESTAURANT_NAME":"Solo Test","APP_URL":"https://example.invalid/","PAYMENT_MODE":"simulation"}),patch.object(st,"secrets",{}):
+                    st.cache_resource.clear()
+                    db=DiningStore(path="smart_dine_v2_demo.db")
+                    db.init("solo-test","Solo Test",True)
+                    t=db.tables("solo-test")[0]
+                    db.set_capacity("solo-test",t["id"],3)
+                    prefix="group_"+t["id"]
+                    family=db.create_group(t["id"],"solo-test",2,ident())
+                    m=db.menu("solo-test",available=True)[0]
+                    family_order=db.submit_group_order(t["id"],family["join_code"],{m["id"]:1},ident())
+                    phone=AppTest.from_file(str(APP))
+                    phone.query_params["table"]=t["token"]
+                    phone.run(timeout=25)
+                    self.assertFalse(phone.exception)
+                    self.assertTrue(phone.button(key=prefix+"_family_path").disabled)
+                    self.assertFalse(phone.button(key=prefix+"_individual_start").disabled)
+                    phone.button(key=prefix+"_individual_start").click().run(timeout=25)
+                    self.assertFalse(phone.exception)
+                    self.assertIn("Choose your food",[h.value for h in phone.subheader])
+                    self.assertNotIn("Your family number",[h.value for h in phone.subheader])
+                    self.assertFalse(any(x.label=="Show family number" for x in phone.expander))
+                    solo=phone.session_state[prefix+"_code"]
+                    self.assertNotEqual(solo,family["join_code"])
+                    self.assertEqual(db.seats(t["id"])["occupied"],3)
+                    order=db.submit_group_order(t["id"],solo,{m["id"]:1},ident())
+                    phone.run(timeout=25)
+                    self.assertTrue(any(x.label=="Your bill" for x in phone.metric))
+                    phone.button(key=prefix+"_cancel_"+order["id"]).click().run(timeout=25)
+                    phone.button(key=prefix+"_cancel_yes_"+order["id"]).click().run(timeout=25)
+                    self.assertFalse(phone.exception)
+                    self.assertEqual(db.group(t["id"],solo)["total_paise"],0)
+                    self.assertEqual(db.group(t["id"],family["join_code"])["total_paise"],m["price_paise"])
+                    self.assertEqual([o["id"] for o in db.kitchen_orders("solo-test")],[family_order["id"]])
             finally:
                 st.cache_resource.clear()
                 os.chdir(previous)
