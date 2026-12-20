@@ -443,6 +443,12 @@ def photo(m):
     else:
         st.markdown('<div class="dish-placeholder">🍽️</div>',unsafe_allow_html=True)
 
+def food_photo_credits():
+    with st.expander("Illustrative food photo credits"):
+        for filename,author,license_id in DEMO_PHOTOS.values():
+            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
+            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
+
 def set_quantity(item_id, key):
     qty=int(st.session_state[key])
     if qty:
@@ -526,7 +532,7 @@ def customer(t):
         group_prefix="group_"+t["id"]
         if st.session_state.get(group_prefix+"_code") and st.session_state.get(group_prefix+"_onboarding")!="family":
             customer_service_bell(t["token"])
-        customer_group(db,t)
+        customer_group(db,t,photo,food_photo_credits)
         return
     install_checkout_guard()
     if takeaway:
@@ -695,10 +701,7 @@ def customer(t):
     previous_orders_live()
     if not cart and st.button("Start a new pickup order" if takeaway else "Start a new dining visit"):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
-    with st.expander("Illustrative food photo credits"):
-        for filename,author,license_id in DEMO_PHOTOS.values():
-            license_text=(f"[CC {license_id.upper()}](https://creativecommons.org/licenses/{license_id}/)" if license_id else "Public domain")
-            st.markdown(f'[{filename.replace("_"," ")}](https://commons.wikimedia.org/wiki/File:{quote(filename)}) — {author} · {license_text} · resized for display.')
+    food_photo_credits()
 
 def staff_login():
     if not st.session_state.get("role"):

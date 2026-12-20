@@ -1,5 +1,8 @@
 """Regression checks for phased dining and transactional pre-kitchen cancellation."""
 import os
+import io
+from PIL import Image
+from presentation import encode_image
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +102,8 @@ class GuidedDining(unittest.TestCase):
                     phone.button(key=prefix+"_start").click().run(timeout=25)
                     self.assertFalse(phone.exception)
                     code=phone.session_state[prefix+"_code"]
+                    short=db.family_number(t["id"],code)
+                    self.assertRegex(short,r"^[A-Z]{2}[0-9]{2}$")
                     self.assertIn("Your family number",[h.value for h in phone.subheader])
                     self.assertNotIn("Choose your food",[h.value for h in phone.subheader])
                     phone.button(key=prefix+"_continue").click().run(timeout=25)
@@ -108,7 +113,7 @@ class GuidedDining(unittest.TestCase):
                     other.query_params["table"]=t["token"]
                     other.run(timeout=25)
                     other.button(key=prefix+"_join_path").click().run(timeout=25)
-                    next(x for x in other.text_input if x.label=="Family number").set_value(code)
+                    next(x for x in other.text_input if x.label=="Family number").set_value(short.lower())
                     next(b for b in other.button if b.label=="Join family").click().run(timeout=25)
                     self.assertFalse(other.exception)
                     self.assertEqual(other.session_state[prefix+"_code"],code)
@@ -136,6 +141,10 @@ class GuidedDining(unittest.TestCase):
                     db.init("solo-test","Solo Test",True)
                     t=db.tables("solo-test")[0]
                     db.set_capacity("solo-test",t["id"],3)
+                    buf=io.BytesIO()
+                    Image.new("RGB",(50,50),"orange").save(buf,"PNG")
+                    uploaded=encode_image(buf.getvalue())
+                    db.save_item("solo-test","Photo test dish","Test","Photo test",1000,9,photo_b64=uploaded)
                     prefix="group_"+t["id"]
                     family=db.create_group(t["id"],"solo-test",2,ident())
                     m=db.menu("solo-test",available=True)[0]
@@ -150,6 +159,8 @@ class GuidedDining(unittest.TestCase):
                     self.assertFalse(phone.exception)
                     self.assertIn("Choose your food",[h.value for h in phone.subheader])
                     self.assertNotIn("Your family number",[h.value for h in phone.subheader])
+                    self.assertTrue(any('data:image/jpeg;base64,'+uploaded in x.value for x in phone.markdown))
+                    self.assertTrue(any('upload.wikimedia.org' in x.value and 'Illustrative photo' in x.value for x in phone.markdown))
                     self.assertFalse(any(x.label=="Show family number" for x in phone.expander))
                     solo=phone.session_state[prefix+"_code"]
                     self.assertNotEqual(solo,family["join_code"])
