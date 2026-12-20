@@ -1063,7 +1063,7 @@ else:
             render()
     else:
         render()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2 dining groups · DEVELOPMENT DEMO")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2 dining groups · Live sync and cancellation · DEVELOPMENT DEMO")
 
 
 

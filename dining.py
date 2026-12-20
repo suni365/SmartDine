@@ -104,6 +104,13 @@ class DiningStore(Store):
 
     def group(self,tid,code):
         with self.tx() as c:
+            # Use a consistent snapshot across active tickets, cancellation
+            # history, sequence numbers and totals. A concurrent cancellation
+            # cannot appear in both the active and cancelled lists.
+            if self.url:
+                self.q(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            else:
+                self.q(c,"BEGIN")
             g=self._group(c,tid,code)
             return self._with_orders(c,g)
 
