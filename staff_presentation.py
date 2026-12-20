@@ -4,11 +4,14 @@ import html
 from pathlib import Path
 
 PHOTO=Path(__file__).resolve().parent/"assets"/"staff-workspaces.jpg"
+EXTRA_PHOTO=Path(__file__).resolve().parent/"assets"/"branding-service.jpg"
 WORKSPACES={
     "Menu & stock":("Menu & Inventory","Manage dishes, pricing, photos and availability","menu"),
     "Tables & QR":("Tables & QR","Create dining tables, manage seating and generate scan-to-order codes","qr"),
     "Kitchen":("Kitchen Live Queue","Track and prepare incoming orders in real time","kitchen"),
     "Billing":("Billing & Payments","Manage dining group bills, simulated collections and receipts","billing"),
+    "Branding":("Restaurant Branding","Personalize your restaurant name, tagline and logo","branding"),
+    "Service bell":("Service Bell","Monitor, acknowledge and resolve customer assistance requests","service"),
 }
 
 
@@ -18,6 +21,11 @@ def workspace_styles():
         photo_css=f'.sd-workspace-art{{background-image:url("data:image/jpeg;base64,{data}")}}'
     except OSError:
         photo_css=""
+    try:
+        extra=base64.b64encode(EXTRA_PHOTO.read_bytes()).decode("ascii")
+        photo_css+=f'.sd-art-branding,.sd-art-service{{background-image:url("data:image/jpeg;base64,{extra}");background-size:200% auto;}}'
+    except OSError:
+        pass
     return """<style>
 .sd-workspace-hero{display:flex;gap:1.2rem;align-items:center;padding:clamp(1rem,3vw,2rem);border:1px solid #d7af65;border-radius:20px;background:radial-gradient(ellipse at top right,#15534e,transparent 65%),linear-gradient(115deg,#081e35,#12364d);color:#fff;box-shadow:0 8px 24px #12233e25;}
 .sd-workspace-copy{flex:1;min-width:0;}
@@ -27,7 +35,7 @@ def workspace_styles():
 .sd-workspace-copy h1{font-size:clamp(1.65rem,4vw,2.8rem);line-height:1.2;font-weight:850;color:#fff;padding:0;margin:.5rem 0;}
 .sd-workspace-copy p{font-size:1rem;line-height:1.45;color:#e5edf5;margin:.25rem 0;overflow-wrap:anywhere;}
 .sd-workspace-art{flex:0 0 min(40%,350px);aspect-ratio:16/9;background-color:#164653;background-size:200% 200%;background-repeat:no-repeat;border:1px solid #d7af65;border-radius:13px;}
-.sd-art-menu{background-position:0 0;}.sd-art-qr{background-position:100% 0;}.sd-art-kitchen{background-position:0 100%;}.sd-art-billing{background-position:100% 100%;}
+.sd-art-branding{background-position:0% 50%;}.sd-art-service{background-position:100% 50%;}.sd-art-menu{background-position:0 0;}.sd-art-qr{background-position:100% 0;}.sd-art-kitchen{background-position:0 100%;}.sd-art-billing{background-position:100% 100%;}
 .st-key-sd_workspace [data-testid="stForm"]{border-radius:14px;border:1px solid #b8c6d6;padding:clamp(.8rem,2vw,1.2rem);}
 .st-key-sd_workspace [data-testid="stWidgetLabel"] p{font-weight:700;}
 .st-key-sd_workspace [data-testid="stFormSubmitButton"] button[kind="primary"]{background:#087253;border-color:#087253;color:#fff;min-height:46px;}

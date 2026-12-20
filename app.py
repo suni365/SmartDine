@@ -20,6 +20,7 @@ from dashboard_presentation import dashboard_styles, performance_header, perform
 from analytics_presentation import analytics_styles, analytics_header, sales_summary, sales_chart, stock_summary, stock_row
 from order_activity_presentation import activity_styles, activity_header, activity_summary, activity_filter, order_cards, LABELS
 from staff_presentation import WORKSPACES, workspace_styles, workspace_header, section_header, process_steps, stock_totals, inventory_table
+from gold_theme import gold_theme_styles
 
 st.set_page_config(page_title="Smart Dine | AIOLUTION", page_icon="🍽️", layout="wide")
 st.markdown("""<style>
@@ -142,6 +143,7 @@ h1,h2,h3 {letter-spacing:-.025em}
 @media(prefers-reduced-motion:reduce){.sd-service-light{animation:none}}
 .sd-takeaway {display:inline-block;background:#1e40af;color:#fff;padding:8px 14px;border-radius:9px;font-weight:800;margin:4px 0 10px}
 </style>""", unsafe_allow_html=True)
+st.markdown(gold_theme_styles(),unsafe_allow_html=True)
 
 def cfg(k,default=""):
     try: return os.environ.get(k) or st.secrets.get(k,default)
@@ -829,7 +831,11 @@ def staff_service_panel():
 
 @st.fragment(run_every="5s")
 def service_page():
-    st.subheader("Customer assistance")
+    st.markdown(section_header("Customer assistance","Live requests · Refreshes every 5 seconds"),unsafe_allow_html=True)
+    requests=db.service_queue(rid)
+    pending=sum(r["status"]=="PENDING" for r in requests)
+    acknowledged=sum(r["status"]=="ACKNOWLEDGED" for r in requests)
+    st.markdown(f'<div class="sd-assistance-summary"><div><span>Open requests</span><strong>{len(requests)}</strong></div><div><span>Awaiting assistance</span><strong>{pending}</strong></div><div><span>Acknowledged</span><strong>{acknowledged}</strong></div></div>',unsafe_allow_html=True)
     staff_service_panel()
 
 @st.fragment(run_every="5s")
@@ -967,23 +973,25 @@ def inventory():
 
 
 def branding_ui():
-    st.subheader("Restaurant branding")
+    st.markdown(section_header("Restaurant details & logo","Update what customers see on the digital menu"),unsafe_allow_html=True)
     if st.session_state.pop("branding_saved",False): st.success("Branding saved.")
     b=db.branding(rid)
-    with st.form("branding",clear_on_submit=True):
-        name=st.text_input("Restaurant display name",b["name"],max_chars=100)
-        tagline=st.text_input("Tagline",b["tagline"],max_chars=160)
-        if b["logo_b64"]: st.image(base64.b64decode(b["logo_b64"]),width=120,caption="Current logo")
-        upload=st.file_uploader("Upload or replace restaurant logo (max 5 MB)",type=["png","jpg","jpeg","webp"])
-        remove=st.checkbox("Remove logo",disabled=not bool(b["logo_b64"]))
-        if st.form_submit_button("Save branding",type="primary"):
-            try:
-                if upload and remove: raise RuleError("Choose either replacement or removal, not both.")
-                image=encode_image(upload.getvalue(),(400,400)) if upload else ("" if remove else None)
-                db.save_branding(rid,name,tagline,image)
-                st.session_state["branding_saved"]=True
-                st.rerun()
-            except Exception as e: fail(e)
+    with st.container(key="sd_branding_form"):
+        with st.form("branding",clear_on_submit=True):
+            name=st.text_input("Restaurant display name",b["name"],max_chars=100)
+            tagline=st.text_input("Tagline",b["tagline"],max_chars=160)
+            if b["logo_b64"]: st.image(base64.b64decode(b["logo_b64"]),width=120,caption="Current logo")
+            upload=st.file_uploader("Upload or replace restaurant logo (max 5 MB)",type=["png","jpg","jpeg","webp"])
+            remove=st.checkbox("Remove logo",disabled=not bool(b["logo_b64"]))
+            if st.form_submit_button("Save branding",type="primary"):
+                try:
+                    if upload and remove: raise RuleError("Choose either replacement or removal, not both.")
+                    image=encode_image(upload.getvalue(),(400,400)) if upload else ("" if remove else None)
+                    db.save_branding(rid,name,tagline,image)
+                    st.session_state["branding_saved"]=True
+                    st.rerun()
+                except Exception as e: fail(e)
+
 
 def tables_ui():
     st.markdown(process_steps([("Create table","Set table name and seat capacity",None),("Generate QR","Download the actual table-specific QR",None),("Scan & order","Guest opens the digital menu",None)]),unsafe_allow_html=True)
