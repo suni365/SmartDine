@@ -10,7 +10,9 @@ def amount(n): return f"₹{n/100:,.2f}"
 def receipt(g):
     lines=["SMARTDINE — DEMO GROUP RECEIPT",f"Group {g['id'][:8].upper()}",f"Payment method: {g['payment_method']}",""]
     for o in g["orders"]:
+        lines.append(f"Order {o['order_number']} · #{o['id'][:8].upper()}")
         for i in o["items"]: lines.append(f"{i['qty']} × {i['name']} — {amount(i['qty']*i['unit_paise'])}")
+        lines.extend([f"Order total: {amount(o['total_paise'])}",""])
     return "\n".join(lines+[f"TOTAL: {amount(g['total_paise'])}","DEMO ONLY — NOT A TAX INVOICE"])
 
 def customer_group(db,t,render_photo,photo_credits):
@@ -131,13 +133,12 @@ def customer_group(db,t,render_photo,photo_credits):
         st.session_state.pop(stepkey,None)
         st.session_state.pop(prefix+"_individual",None)
         st.rerun()
-    a,b=st.columns(2)
-    a.metric("Your bill" if individual else "Group bill",amount(g["total_paise"]))
-    b.metric("Orders",len(g["orders"]))
+    if g["orders"]: st.subheader("Submitted orders")
     for o in g["orders"]:
         with st.container(border=True):
-            st.write(f"Order #{o['id'][:8].upper()} · {o['status'].title()}")
+            st.write(f"**Order {o['order_number']}** · #{o['id'][:8].upper()} · {o['status'].title()}")
             for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+            st.markdown(f"**Order {o['order_number']} total: {amount(o['total_paise'])}**")
             if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
                 confirmkey=prefix+"_cancel_confirm_"+o["id"]
                 if st.session_state.get(confirmkey):
@@ -158,35 +159,52 @@ def customer_group(db,t,render_photo,photo_credits):
     if g.get("cancelled_orders"):
         with st.expander("Cancelled orders (not charged)"):
             for o in g["cancelled_orders"]:
-                st.caption(f"Order #{o['id'][:8].upper()} · Cancelled")
+                st.caption(f"Order {o['order_number']} · #{o['id'][:8].upper()} · Cancelled")
                 for i in o["items"]: st.write(f"{i['qty']} × {i['name']}")
     if g["status"]=="OPEN":
-        with st.form(prefix+"_order_"+g["id"]):
-            st.subheader("Choose your food")
-            cart={};instructions={}
-            for m in db.menu(t["restaurant_id"],available=True,photos=True):
-                with st.container(border=True):
-                    picture,info=st.columns([1,2])
-                    with picture: render_photo(m)
-                    with info:
-                        st.write(f"**{m['name']}** — {amount(m['price_paise'])}")
-                        if m["description"]: st.caption(m["description"])
-                        q=st.number_input("Qty",0,min(100,m["stock"]),0,key=prefix+g["id"]+m["id"],label_visibility="collapsed")
-                if q: cart[m["id"]]=q
-            st.markdown("**Food allergies / special requirements**")
-            allergies=[a for a in ALLERGENS if st.checkbox(a,key=prefix+g["id"]+a)]
-            comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500)
-            st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
-            submit=st.form_submit_button("Send order directly to kitchen",type="primary")
-        photo_credits()
-        if submit:
-            try:
-                db.submit_group_order(tid,g["join_code"],cart,st.session_state.setdefault(prefix+"_order_id",ident()),allergies,comment)
-                st.session_state.pop(prefix+"_order_id",None)
-                for key in list(st.session_state):
-                    if key.startswith(prefix+g["id"]): del st.session_state[key]
+        draftkey=prefix+"_draft_"+g["id"]
+        noticekey=draftkey+"_sent"
+        if st.session_state.pop(noticekey,False):
+            st.success("Order sent to kitchen. You can place another separate order.")
+        if draftkey not in st.session_state:
+            st.session_state[draftkey]=ident()
+        if st.session_state[draftkey] is None:
+            if st.button("Order again",key=prefix+"_again_"+g["id"],type="primary",use_container_width=True):
+                st.session_state[draftkey]=ident()
                 st.rerun()
-            except RuleError as e: st.error(str(e))
+        else:
+            request_id=st.session_state[draftkey]
+            draft_prefix=prefix+"_draft_"+g["id"]+"_"+request_id
+            with st.form(draft_prefix):
+                st.subheader("Choose your food")
+                st.caption("This order starts with an empty cart. Only selected dishes will be sent.")
+                cart={}
+                for m in db.menu(t["restaurant_id"],available=True,photos=True):
+                    with st.container(border=True):
+                        picture,info=st.columns([1,2])
+                        with picture: render_photo(m)
+                        with info:
+                            st.write(f"**{m['name']}** — {amount(m['price_paise'])}")
+                            if m["description"]: st.caption(m["description"])
+                            q=st.number_input("Qty",0,min(100,m["stock"]),0,key=draft_prefix+"_qty_"+m["id"],label_visibility="collapsed")
+                    if q: cart[m["id"]]=q
+                st.markdown("**Food allergies / special requirements**")
+                allergies=[a for a in ALLERGENS if st.checkbox(a,key=draft_prefix+"_allergy_"+a)]
+                comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500,key=draft_prefix+"_comment")
+                st.warning("Tell staff directly about any food allergy. Selecting an option does not guarantee allergen-free preparation.")
+                submit=st.form_submit_button("Send order directly to kitchen",type="primary")
+            photo_credits()
+            if submit:
+                try:
+                    db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment)
+                    st.session_state[draftkey]=None
+                    st.session_state[noticekey]=True
+                    st.rerun()
+                except RuleError as e: st.error(str(e))
+        a,b=st.columns(2)
+        a.metric("Your bill" if individual else "Current group subtotal",amount(g["total_paise"]))
+        b.metric("Orders",len(g["orders"]))
+        st.caption("Running subtotal only. The final bill will include all non-cancelled orders once.")
         st.subheader("Pay after dining")
         method=st.radio("Payment method",["Cash","Online (test only)"],horizontal=True,key=prefix+"_method")
         if st.button("Request final bill" if individual else "Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
@@ -194,6 +212,7 @@ def customer_group(db,t,render_photo,photo_credits):
             except RuleError as e: st.error(str(e))
         st.caption("The bill becomes available once all orders are served.")
     elif g["status"]=="BILL_REQUESTED":
+        st.metric("Final bill" if individual else "Final group bill",amount(g["total_paise"]))
         if g["payment_method"]=="CASH": st.info("Cash collection requested. Hand cash to staff; staff will confirm payment.")
         else:
             st.warning("Online payment simulation — no money is collected.")
@@ -203,6 +222,7 @@ def customer_group(db,t,render_photo,photo_credits):
     elif g["status"]=="CLOSED" and not g["orders"]:
         st.info("This empty group was closed by staff.")
     else:
+        st.metric("Final bill" if individual else "Final group bill",amount(g["total_paise"]))
         st.success("Group bill marked paid.")
         st.download_button("Download group demo receipt",receipt(g),file_name="group-receipt.txt",key=prefix+"_receipt")
 
@@ -211,7 +231,10 @@ def staff_bills(db,r,day):
     for g in db.staff_groups(r,day):
         with st.container(border=True):
             st.write(f"**{g['label']} · Group #{g['id'][:8].upper()}**")
-            st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()} · {amount(g['total_paise'])}")
+            st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()}")
+            for o in g["orders"]:
+                st.write(f"Order {o['order_number']} · {o['status'].title()} · {amount(o['total_paise'])}")
+            st.markdown(f"**{'Current subtotal' if g['status']=='OPEN' else 'Final group total'}: {amount(g['total_paise'])}**")
             if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
                 st.warning("💵 CASH COLLECTION REQUESTED")
                 if st.button("Confirm cash received (demo)",key="cash_"+g["id"]):
