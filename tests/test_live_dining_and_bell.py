@@ -1,5 +1,7 @@
 """Reopen unpaid bills, poll group statuses without touching draft, repeat alarm."""
 import ast
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import os
 import tempfile
 import unittest
@@ -72,10 +74,10 @@ class BillingRevision(unittest.TestCase):
             def radio(self,label,options,**kwargs): return options[0]
         ui=PollRecorder()
         ui.session_state["draft_qty"]=2
-        ctx={"st":ui,"RuleError":RuleError,"amount":lambda n:f"₹{n/100:,.2f}"}
+        ctx={"st":ui,"RuleError":RuleError,"datetime":datetime,"ZoneInfo":ZoneInfo,"amount":lambda n:f"₹{n/100:,.2f}"}
         tree=ast.parse((ROOT/"dining_ui.py").read_text())
-        node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="live_group_panel")
-        exec(compile(ast.Module(body=[node],type_ignores=[]),str(ROOT/"dining_ui.py"),"exec"),ctx)
+        nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in {"live_group_panel","_cancel_ticket","_set_cancel_confirmation"}]
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(ROOT/"dining_ui.py"),"exec"),ctx)
         o=self.db.submit_group_order(self.tid,self.code,{self.menu[0]["id"]:1},ident())
         ctx["live_group_panel"](self.db,self.tid,self.code,"group_test",False,"OPEN")
         self.assertEqual(ui.intervals["live_group_panel"][0],"5s")

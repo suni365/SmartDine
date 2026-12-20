@@ -55,10 +55,10 @@ class StaffPresentation(unittest.TestCase):
                             self.assertFalse(at.exception)
                             self.assertEqual(next(i["stock"] for i in db.menu("staff-test") if i["id"]==meal["id"]),7)
                         if page=="Kitchen":
-                            at.button(key="advance_"+order["id"]).click().run(timeout=25)
+                            at.button(key="advance_"+order["id"]+"_NEW").click().run(timeout=25)
                             self.assertFalse(at.exception)
                             self.assertEqual(db.order(order["tracking_token"])["status"],"PREPARING")
-                            at.button(key="advance_"+order["id"]).click().run(timeout=25)
+                            at.button(key="advance_"+order["id"]+"_PREPARING").click().run(timeout=25)
                             self.assertFalse(at.exception)
                             self.assertEqual(db.order(order["tracking_token"])["status"],"READY")
                         if page=="Billing":

@@ -1,5 +1,7 @@
 """Streamlit development UI for dine-in groups."""
 from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 from staff_presentation import section_header
 from dining import ALLERGENS
@@ -175,6 +177,25 @@ def customer_group(db,t,render_photo,photo_credits):
                 except RuleError as e: st.error(str(e))
     live_group_panel(db,tid,g["join_code"],prefix,individual,g["status"])
 
+def _set_cancel_confirmation(key, show):
+    if show:
+        st.session_state[key]=True
+    else:
+        st.session_state.pop(key,None)
+
+def _cancel_ticket(db,tid,code,oid,number,confirmkey,feedbackkey):
+    """Run before the fragment renders, so the next snapshot already reflects cancellation."""
+    st.session_state.pop(confirmkey,None)
+    try:
+        changed=db.cancel_group_order(tid,code,oid)
+        message=(f"Order {number} cancelled. Removed from your group bill and stock restored."
+                 if changed else f"Order {number} was already cancelled. It is not charged.")
+        st.session_state[feedbackkey]=("success",message)
+    except RuleError as exc:
+        st.session_state[feedbackkey]=("warning",str(exc))
+    except Exception:
+        st.session_state[feedbackkey]=("error","Cancellation could not be confirmed. Check the refreshed order status or ask staff before retrying.")
+
 @st.fragment(run_every="5s")
 def live_group_panel(db,tid,code,prefix,individual,initial_status):
     try:
@@ -182,38 +203,57 @@ def live_group_panel(db,tid,code,prefix,individual,initial_status):
     except RuleError as e:
         st.warning(str(e))
         return
+    except Exception:
+        st.error("Live order status is temporarily unavailable. Retrying automatically; do not place the same order again.")
+        return
     if g["status"]!=initial_status:
         # A bill has been requested, reopened, paid or closed from another
         # device. Rebuild the form once to reflect the authoritative state.
         st.rerun()
-    st.caption("Kitchen status updates automatically every 5 seconds.")
+    st.subheader("Live order status")
+    st.caption("Kitchen status updates automatically every 5 seconds while this page is open.")
+    st.caption("Last checked: "+datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%I:%M:%S %p IST"))
+    feedbackkey=prefix+"_cancel_feedback_"+g["id"]
+    feedback=st.session_state.get(feedbackkey)
+    if feedback:
+        getattr(st,feedback[0])(feedback[1])
+    if not g["orders"]:
+        st.info("No active submitted orders. Any cancelled orders are listed below and are not charged.")
     if g["orders"]: st.subheader("Submitted orders")
     for o in g["orders"]:
         with st.container(border=True):
             st.write(f"**Order {o['order_number']}** · #{o['id'][:8].upper()} · {o['status'].title()}")
             for i in o["items"]: st.write(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
             st.markdown(f"**Order {o['order_number']} total: {amount(o['total_paise'])}**")
-            if g["status"]=="OPEN" and o["status"]=="NEW" and not o.get("acknowledged_at"):
-                confirmkey=prefix+"_cancel_confirm_"+o["id"]
+            # Use the same kitchen stage colors and keep the cancellation
+            # controls scoped to the exact immutable ticket ID.
+            status=o["status"]
+            stage={"NEW":(1,"New order received"),"PREPARING":(2,"Preparing"),"READY":(3,"Ready to serve"),"SERVED":(4,"Served")}.get(status)
+            if stage:
+                st.markdown(f'<div class="sd-status sd-status-{status.lower()}">{stage[1]}</div>',unsafe_allow_html=True)
+                st.progress(stage[0]/4,text="Current status: "+stage[1])
+            confirmkey=prefix+"_cancel_confirm_"+o["id"]
+            eligible=g["status"]=="OPEN" and status=="NEW" and o["payment_status"]=="PENDING" and not o.get("acknowledged_at")
+            if eligible:
                 if st.session_state.get(confirmkey):
-                    st.warning("Cancel this entire order? Its items will be removed from your bill.")
+                    st.warning(f"Cancel Order {o['order_number']}? {amount(o['total_paise'])} will be removed from your bill.")
                     yes,no=st.columns(2)
-                    if yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"]):
-                        try:
-                            db.cancel_group_order(tid,g["join_code"],o["id"])
-                            st.session_state.pop(confirmkey,None)
-                            st.rerun()
-                        except RuleError as e: st.error(str(e))
-                    if no.button("Keep order",key=prefix+"_cancel_no_"+o["id"]):
-                        st.session_state.pop(confirmkey,None)
-                        st.rerun()
-                elif st.button("Cancel order",key=prefix+"_cancel_"+o["id"]):
-                    st.session_state[confirmkey]=True
-                    st.rerun()
+                    yes.button("Confirm cancellation",key=prefix+"_cancel_yes_"+o["id"],
+                               on_click=_cancel_ticket,args=(db,tid,code,o["id"],o["order_number"],confirmkey,feedbackkey))
+                    no.button("Keep order",key=prefix+"_cancel_no_"+o["id"],
+                              on_click=_set_cancel_confirmation,args=(confirmkey,False))
+                else:
+                    st.button("Cancel order",key=prefix+"_cancel_"+o["id"],
+                              on_click=_set_cancel_confirmation,args=(confirmkey,True))
+            else:
+                if st.session_state.pop(confirmkey,None):
+                    st.warning("The kitchen has already acknowledged or started this order. Cancellation was not applied.")
+                if g["status"]=="OPEN":
+                    st.caption("Kitchen has accepted this order. Ask staff if you need to cancel it.")
     if g.get("cancelled_orders"):
         with st.expander("Cancelled orders (not charged)"):
             for o in g["cancelled_orders"]:
-                st.caption(f"Order {o['order_number']} · #{o['id'][:8].upper()} · Cancelled")
+                st.caption(f"Order {o['order_number']} · #{o['id'][:8].upper()} · Cancelled · {amount(o['total_paise'])} removed from bill")
                 for i in o["items"]: st.write(f"{i['qty']} × {i['name']}")
     if g["status"]=="OPEN":
         a,b=st.columns(2)
@@ -262,18 +302,25 @@ def staff_bills(db,r,day):
             st.write(f"{g['party_size']} guests · {g['status'].replace('_',' ').title()}")
             for o in g["orders"]:
                 st.write(f"Order {o['order_number']} · {o['status'].title()} · {amount(o['total_paise'])}")
+                for i in o["items"]:
+                    st.caption(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+            if g.get("cancelled_orders"):
+                with st.expander("Cancelled orders · not charged"):
+                    for o in g["cancelled_orders"]:
+                        st.caption(f"Order {o['order_number']} · {amount(o['total_paise'])} removed")
+                        for i in o["items"]: st.caption(f"{i['qty']} × {i['name']}")
             st.markdown(f"**{'Current subtotal' if g['status']=='OPEN' else 'Final group total'}: {amount(g['total_paise'])}**")
             if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
                 st.warning("💵 CASH COLLECTION REQUESTED")
                 if st.button("Confirm cash received (demo)",key="cash_"+g["id"]+"_"+g["bill_request_id"]):
-                    try: db.confirm_cash(r,g["id"],g["bill_request_id"]);st.rerun(scope="fragment")
+                    try: db.confirm_cash(r,g["id"],g["bill_request_id"]);st.rerun()
                     except RuleError as e: st.error(str(e))
             elif g["status"]=="BILL_REQUESTED": st.info("Awaiting online test payment")
             if g["status"] in ("PAID","CLOSED"):
                 st.download_button("Group demo receipt",receipt(g),file_name="group-"+g["id"][:8]+".txt",key="gr_"+g["id"])
             if g["status"]=="PAID" or (g["status"]=="OPEN" and not g["orders"]):
                 if st.button("Clear seats after guests leave" if g["status"]=="PAID" else "Cancel empty group and release seats",key="clear_"+g["id"]):
-                    try: db.close_group(r,g["id"]);st.rerun(scope="fragment")
+                    try: db.close_group(r,g["id"]);st.rerun()
                     except RuleError as e: st.error(str(e))
 
 def seat_settings(db,r,t):

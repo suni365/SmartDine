@@ -4,6 +4,9 @@ import json
 import re
 import string
 import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from store import Store, RuleError, ident, token, now, today, STAGES
 
 FAMILY_JOIN_WINDOW = 300
@@ -12,6 +15,21 @@ FAMILY_JOIN_MAX_FAILURES = 5
 ALLERGENS = ("Peanuts / tree nuts", "Milk / dairy", "Eggs", "Wheat / gluten", "Fish / shellfish")
 
 class DiningStore(Store):
+    @contextmanager
+    def _read_snapshot(self):
+        """All queries for a live display use one committed database snapshot.
+
+        A cancellation can move a ticket from active to cancelled while another
+        device polls. PostgreSQL's default READ COMMITTED and SQLite's implicit
+        SELECT transactions otherwise allow a mixed, contradictory result.
+        """
+        with self.tx() as c:
+            if self.url:
+                self.q(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            else:
+                self.q(c,"BEGIN")
+            yield c
+
     def _table_lock(self,c,tid,r):
         t=self.one(c,"SELECT * FROM dining_tables WHERE id=? AND restaurant_id=?"+(" FOR UPDATE" if self.url else ""),(tid,r))
         if not t or self.one(c,"SELECT table_id FROM takeaway_points WHERE table_id=?",(tid,)):
@@ -103,7 +121,7 @@ class DiningStore(Store):
         return result
 
     def group(self,tid,code):
-        with self.tx() as c:
+        with self._read_snapshot() as c:
             g=self._group(c,tid,code)
             return self._with_orders(c,g)
 
@@ -261,12 +279,12 @@ class DiningStore(Store):
             self.q(c,"DELETE FROM family_invites WHERE group_id=?",(gid,))
 
     def staff_groups(self,r,day=None):
-        with self.tx() as c:
+        with self._read_snapshot() as c:
             groups=self.rows(c,"SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND (g.status<>'CLOSED' OR g.paid_at IS NOT NULL) ORDER BY g.created_at DESC",(r,))
             return [self._with_orders(c,g) for g in groups if g["status"]!="CLOSED" or (day and g["paid_at"] and self.one(c,"SELECT id FROM orders WHERE visit_id=? AND business_date=?",(g["id"],day)))]
 
     def kitchen_orders(self,r):
-        with self.tx() as c:
+        with self._read_snapshot() as c:
             orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
             numbers={}
             for o in orders:
@@ -278,6 +296,31 @@ class DiningStore(Store):
                 o["items"]=self._order_items(c,o["id"])
                 o["allergies"]=json.loads(o["allergies"] or "[]")
             return orders
+
+    def stats(self,r,day):
+        """Selected-date collections and cancellation history, plus current outstanding.
+
+        Fetch paid and unpaid records in the same snapshot so payment cannot
+        appear in both buckets during a dashboard refresh. Current outstanding
+        deliberately includes unpaid groups from earlier days.
+        """
+        start=datetime.fromisoformat(day).replace(tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(timezone.utc)
+        end=start+timedelta(days=1)
+        with self._read_snapshot() as c:
+            stats=self._stats_from_orders(self._paid_orders(c,r,day))
+            pending=self.rows(c,"SELECT o.*,t.label,l.group_id,g.status AS bill_status FROM orders o JOIN dining_group_orders l ON l.order_id=o.id JOIN dining_groups g ON g.id=l.group_id JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND o.payment_status='PENDING' AND g.status IN ('OPEN','BILL_REQUESTED') ORDER BY o.created_at,o.id",(r,))
+            cancelled=self.rows(c,"SELECT o.*,t.label,x.group_id,x.cancelled_at FROM orders o JOIN cancelled_group_orders x ON x.order_id=o.id JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND x.cancelled_at>=? AND x.cancelled_at<? ORDER BY x.cancelled_at,o.id",(r,start.isoformat(timespec="seconds"),end.isoformat(timespec="seconds")))
+            numbers={}
+            for o in pending+cancelled:
+                gid=o["group_id"]
+                if gid not in numbers: numbers[gid]=self._ticket_numbers(c,gid)
+                o["order_number"]=numbers[gid][o["id"]]
+                o["items"]=self._order_items(c,o["id"])
+            for o in cancelled: o["status"]="CANCELLED"
+            stats.update(pending_records=pending,pending_total=sum(o["total_paise"] for o in pending),
+                         pending_groups=len({o["group_id"] for o in pending}),
+                         cancelled_records=cancelled,cancelled_total=sum(o["total_paise"] for o in cancelled))
+            return stats
 
     def kitchen_group_totals(self,r):
         """One subtotal per dining group, including served tickets, never cancelled ones."""
