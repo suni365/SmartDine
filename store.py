@@ -226,7 +226,7 @@ class Store:
             if prev: return prev
             items=[]
             for item_id,qty in sorted(cart.items()):
-                m=self.one(c,"SELECT * FROM menu WHERE restaurant_id=? AND id=? AND active=1 AND stock>=?",(r,item_id,qty))
+                m=self.one(c,"SELECT * FROM menu WHERE restaurant_id=? AND id=? AND active=1 AND stock>=? AND NOT EXISTS (SELECT 1 FROM menu_categories mc WHERE mc.restaurant_id=menu.restaurant_id AND mc.name=menu.category AND mc.active=0)",(r,item_id,qty))
                 if not m:
                     prev=existing()
                     if prev: return prev
@@ -301,13 +301,16 @@ class Store:
                 return
             items=self.rows(c,"SELECT * FROM order_items WHERE order_id=? ORDER BY item_id",(o["id"],))
             for i in items:
-                n=self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=?",
+                n=self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=? AND NOT EXISTS (SELECT 1 FROM menu_categories mc WHERE mc.restaurant_id=menu.restaurant_id AND mc.name=menu.category AND mc.active=0)",
                     (i["qty"],i["item_id"],o["restaurant_id"],i["qty"])).rowcount
                 if n!=1: raise RuleError("Stock changed. No simulated payment was recorded; please start a fresh order.")
-            ts=now()
+            ts,day=now(),today()
             self.q(c,"UPDATE orders SET payment_status='PAID',payment_ref=?,paid_at=?,business_date=?,status='NEW' WHERE id=?",
-                ("sim_"+ident(),ts,today(),o["id"]))
+                ("sim_"+ident(),ts,day,o["id"]))
             self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),o["id"],"NEW",ts))
+            self._after_simulated_payment(c,o,ts,day)
+    def _after_simulated_payment(self,c,o,ts,day):
+        """Optional transaction hook for a payment ledger."""
     def paid_orders(self,r,day=None,active=False):
         with self.tx() as c:
             return self._paid_orders(c,r,day,active)

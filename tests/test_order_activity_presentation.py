@@ -43,7 +43,7 @@ class OrderActivityPresentation(unittest.TestCase):
                     db.simulate_payment(order["tracking_token"],True)
                     st.cache_resource.clear()
                     at=AppTest.from_file(str(APP)).run(timeout=25)
-                    at.text_input[0].set_value("owner-test")
+                    at.text_input[0].set_value("owner"); at.text_input[1].set_value("owner-test")
                     at.button[0].click().run(timeout=25)
                     self.assertFalse(at.exception)
                     ref=order["id"][:8].upper()

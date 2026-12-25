@@ -46,7 +46,7 @@ class GoldTheme(unittest.TestCase):
                     request=db.service_request(table["token"],SERVICE_REASONS[0])
                     st.cache_resource.clear()
                     at=AppTest.from_file(str(APP)).run(timeout=25)
-                    at.text_input[0].set_value("owner-test")
+                    at.text_input[0].set_value("owner"); at.text_input[1].set_value("owner-test")
                     at.button[0].click().run(timeout=25)
                     self.assertFalse(at.exception)
                     at.sidebar.radio[0].set_value("Branding").run(timeout=25)

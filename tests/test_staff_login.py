@@ -42,24 +42,24 @@ class StaffLogin(unittest.TestCase):
     def start(self):
         at = AppTest.from_file(str(APP)).run(timeout=20)
         self.assertFalse(at.exception)
-        self.assertEqual(at.selectbox[0].options, ["Owner", "Kitchen", "Billing"])
+        self.assertEqual(at.text_input[0].label, "Username")
         return at
 
     @staticmethod
     def sign_in(at, role, password):
-        at.selectbox[0].set_value(role)
-        at.text_input[0].set_value(password)
+        at.text_input[0].set_value(role.lower())
+        at.text_input[1].set_value(password)
         return at.button[0].click().run(timeout=20)
 
     def test_reject_incorrect_password(self):
         at = self.sign_in(self.start(), "Owner", "wrong-password")
         self.assertFalse(at.exception)
-        self.assertEqual(at.error[0].value, "Incorrect credentials.")
+        self.assertEqual(at.error[0].value, "Incorrect credentials or too many attempts. Try again later.")
         self.assertNotIn("role", at.session_state)
 
     def test_roles_and_signout(self):
         expected = {
-            "Owner": ["Overview", "Menu & stock", "Tables & QR", "Branding", "Kitchen", "Billing", "Service bell"],
+            "Owner": ["Overview", "Menu & stock", "Tables & QR", "Branding", "Kitchen", "Billing", "Service bell", "User & roles", "Audit log"],
             "Kitchen": ["Kitchen", "Service bell"],
             "Billing": ["Billing", "Service bell"],
         }
@@ -67,13 +67,13 @@ class StaffLogin(unittest.TestCase):
             with self.subTest(role=role):
                 at = self.sign_in(self.start(), role, role.lower() + "-test")
                 self.assertFalse(at.exception)
-                self.assertEqual(at.session_state["role"], role)
+                self.assertEqual(at.session_state["role"], "Cashier" if role=="Billing" else role)
                 self.assertEqual(at.sidebar.radio[0].options, pages)
                 self.assertFalse(any("sd-login-header" in m.value for m in at.markdown))
                 next(b for b in at.sidebar.button if b.label == "Sign out").click().run(timeout=20)
                 self.assertFalse(at.exception)
                 self.assertNotIn("role", at.session_state)
-                self.assertEqual(at.selectbox[0].label, "Staff role")
+                self.assertEqual(at.text_input[0].label, "Username")
 
     def test_markup_escape_and_bundled_background(self):
         header = login_header({"name": "<script>alert(1)</script>", "tagline": "<b>Test</b>"})

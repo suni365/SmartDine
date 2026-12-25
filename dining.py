@@ -183,7 +183,7 @@ class DiningStore(Store):
             items=[]
             for mid,qty in sorted(cart.items()):
                 m=self.one(c,"SELECT * FROM menu WHERE id=? AND restaurant_id=? AND active=1",(mid,g["restaurant_id"]))
-                if not m or not self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=?",(qty,mid,g["restaurant_id"],qty)).rowcount: raise RuleError("Stock changed; update your order.")
+                if not m or not self.q(c,"UPDATE menu SET stock=stock-? WHERE id=? AND restaurant_id=? AND active=1 AND stock>=? AND NOT EXISTS (SELECT 1 FROM menu_categories mc WHERE mc.restaurant_id=menu.restaurant_id AND mc.name=menu.category AND mc.active=0)",(qty,mid,g["restaurant_id"],qty)).rowcount: raise RuleError("Stock changed; update your order.")
                 items.append((mid,m["name"],qty,m["price_paise"]))
             total=sum(q*p for _,_,q,p in items)
             self.q(c,"INSERT INTO orders(id,restaurant_id,table_id,tracking_token,visit_id,party_size,created_at,payment_status,status,total_paise) VALUES (?,?,?,?,?,?,?,'PENDING','NEW',?)",(request_id,g["restaurant_id"],tid,token(),g["id"],g["party_size"],now(),total))

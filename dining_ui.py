@@ -5,12 +5,16 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from staff_presentation import section_header
 from dining import ALLERGENS
+from v3_ui import group_menu, staff_payment_form
+from v3_store import PAYMENT_METHODS
 from store import ident, RuleError
 
 def amount(n): return f"₹{n/100:,.2f}"
 
 def receipt(g):
-    lines=["SMARTDINE — DEMO GROUP RECEIPT",f"Group {g['id'][:8].upper()}",f"Payment method: {g['payment_method']}",""]
+    parts=g.get("payments",[])
+    payment=", ".join(PAYMENT_METHODS[p["method"]]+" "+amount(p["amount_paise"]) for p in parts) if parts else g["payment_method"]
+    lines=["SMARTDINE — DEMO GROUP RECEIPT",f"Group {g['id'][:8].upper()}",f"Payment method: {payment}",""]
     for o in g["orders"]:
         lines.append(f"Order {o['order_number']} · #{o['id'][:8].upper()}")
         for i in o["items"]: lines.append(f"{i['qty']} × {i['name']} — {amount(i['qty']*i['unit_paise'])}")
@@ -149,19 +153,8 @@ def customer_group(db,t,render_photo,photo_credits):
         else:
             request_id=st.session_state[draftkey]
             draft_prefix=prefix+"_draft_"+g["id"]+"_"+request_id
+            cart=group_menu(db.menu(t["restaurant_id"],available=True,photos=True),draft_prefix,render_photo)
             with st.form(draft_prefix):
-                st.subheader("Choose your food")
-                st.caption("This order starts with an empty cart. Only selected dishes will be sent.")
-                cart={}
-                for m in db.menu(t["restaurant_id"],available=True,photos=True):
-                    with st.container(border=True):
-                        picture,info=st.columns([1,2])
-                        with picture: render_photo(m)
-                        with info:
-                            st.write(f"**{m['name']}** — {amount(m['price_paise'])}")
-                            if m["description"]: st.caption(m["description"])
-                            q=st.number_input("Qty",0,min(100,m["stock"]),0,key=draft_prefix+"_qty_"+m["id"],label_visibility="collapsed")
-                    if q: cart[m["id"]]=q
                 st.markdown("**Food allergies / special requirements**")
                 allergies=[a for a in ALLERGENS if st.checkbox(a,key=draft_prefix+"_allergy_"+a)]
                 comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500,key=draft_prefix+"_comment")
@@ -172,6 +165,7 @@ def customer_group(db,t,render_photo,photo_credits):
                 try:
                     db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment)
                     st.session_state[draftkey]=None
+                    st.session_state.pop(draft_prefix+"_cart",None)
                     st.session_state[noticekey]=True
                     st.rerun()
                 except RuleError as e: st.error(str(e))
@@ -267,14 +261,14 @@ def live_group_panel(db,tid,code,prefix,individual,initial_status):
                 st.markdown(f"**Current total: {amount(g['total_paise'])}**")
                 st.caption("You can order again before requesting or paying the final bill.")
         st.subheader("Pay after dining")
-        method=st.radio("Payment method",["Cash","Online (test only)"],horizontal=True,key=prefix+"_method")
+        method=st.radio("Payment method",["Cash","Pay at counter (UPI/card/split)","Online (test only)"],horizontal=True,key=prefix+"_method")
         if st.button("Request final bill" if individual else "Request final group bill",disabled=not g["orders"] or any(o["status"]!="SERVED" for o in g["orders"]),key=prefix+"_bill"):
-            try: db.request_bill(tid,g["join_code"],"CASH" if method=="Cash" else "ONLINE_TEST");st.rerun()
+            try: db.request_bill(tid,g["join_code"],"ONLINE_TEST" if method=="Online (test only)" else "CASH");st.rerun()
             except RuleError as e: st.error(str(e))
         st.caption("The bill becomes available once all orders are served.")
     elif g["status"]=="BILL_REQUESTED":
         st.metric("Final bill" if individual else "Final group bill",amount(g["total_paise"]))
-        if g["payment_method"]=="CASH": st.info("Cash collection requested. Hand cash to staff; staff will confirm payment.")
+        if g["payment_method"]=="CASH": st.info("Counter collection requested. Pay staff by your chosen method; staff will record the payment.")
         else:
             st.warning("Online payment simulation — no money is collected.")
             if st.button("Simulate successful payment",key=prefix+"_simulate_"+g["bill_request_id"]):
@@ -310,13 +304,12 @@ def staff_bills(db,r,day):
                         st.caption(f"Order {o['order_number']} · {amount(o['total_paise'])} removed")
                         for i in o["items"]: st.caption(f"{i['qty']} × {i['name']}")
             st.markdown(f"**{'Current subtotal' if g['status']=='OPEN' else 'Final group total'}: {amount(g['total_paise'])}**")
-            if g["status"]=="BILL_REQUESTED" and g["payment_method"]=="CASH":
-                st.warning("💵 CASH COLLECTION REQUESTED")
-                if st.button("Confirm cash received (demo)",key="cash_"+g["id"]+"_"+g["bill_request_id"]):
-                    try: db.confirm_cash(r,g["id"],g["bill_request_id"]);st.rerun()
-                    except RuleError as e: st.error(str(e))
-            elif g["status"]=="BILL_REQUESTED": st.info("Awaiting online test payment")
+            if g["status"]=="BILL_REQUESTED":
+                st.info("Payment requested · verify the amount before recording a demo collection.")
+                staff_payment_form(db,r,g)
             if g["status"] in ("PAID","CLOSED"):
+                parts=db.collection_breakdown(r,g["id"])
+                for part in parts: st.caption(PAYMENT_METHODS[part["method"]]+" · "+amount(part["amount_paise"])+" ("+part["source"].replace("_"," ").lower()+")")
                 st.download_button("Group demo receipt",receipt(g),file_name="group-"+g["id"][:8]+".txt",key="gr_"+g["id"])
             if g["status"]=="PAID" or (g["status"]=="OPEN" and not g["orders"]):
                 if st.button("Clear seats after guests leave" if g["status"]=="PAID" else "Cancel empty group and release seats",key="clear_"+g["id"]):

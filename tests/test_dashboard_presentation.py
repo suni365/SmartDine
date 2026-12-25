@@ -45,7 +45,7 @@ class DashboardPresentation(unittest.TestCase):
                 }), patch.object(st,"secrets",{}):
                     st.cache_resource.clear()
                     at=AppTest.from_file(str(APP)).run(timeout=25)
-                    at.text_input[0].set_value("owner-test")
+                    at.text_input[0].set_value("owner"); at.text_input[1].set_value("owner-test")
                     at.button[0].click().run(timeout=25)
                     self.assertFalse(at.exception)
                     self.assertEqual(at.sidebar.radio[0].value,"Overview")

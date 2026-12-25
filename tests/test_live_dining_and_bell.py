@@ -125,7 +125,7 @@ class LiveApp(unittest.TestCase):
                     self.assertEqual(db.group(tid,g["join_code"])["status"],"OPEN")
                     request=db.service_request(t["token"],SERVICE_REASONS[0])
                     staff=AppTest.from_file(str(ROOT/"app.py")).run(timeout=25)
-                    staff.text_input[0].set_value("owner-test")
+                    staff.text_input[0].set_value("owner"); staff.text_input[1].set_value("owner-test")
                     staff.button[0].click().run(timeout=25)
                     staff.sidebar.radio[0].set_value("Menu & stock").run(timeout=25)
                     self.assertFalse(staff.exception)

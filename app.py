@@ -1,5 +1,4 @@
 import base64
-import hmac
 import hashlib
 import html
 import io
@@ -12,6 +11,8 @@ import qrcode
 import streamlit as st
 from streamlit.components.v1 import html as component_html
 from dining import DiningStore
+from v3_store import V3Store, PAGES, DIETS, workspace_permissions
+from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations
 from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
@@ -156,15 +157,16 @@ rname=cfg("RESTAURANT_NAME","AIOLUTION Kitchen")
 _app_url=urlsplit(cfg("APP_URL","http://localhost:8501").strip())
 base=urlunsplit((_app_url.scheme,_app_url.netloc,_app_url.path.rstrip("/")+"/","",""))
 payment_mode=cfg("PAYMENT_MODE","simulation" if demo else "")
-creds={role:cfg(role.upper()+"_PASSWORD",role.lower()+"-demo" if demo else "") for role in ("Owner","Kitchen","Billing")}
-if not demo and (payment_mode!="simulation" or any(len(p)<16 or p.startswith("REPLACE") for p in creds.values()) or len(set(creds.values()))!=3 or not base.startswith("https://") or "YOUR-APP" in base):
-    st.error("Configuration incomplete. Supply three distinct staff passwords (at least 16 characters), HTTPS APP_URL and PAYMENT_MODE=simulation.")
+owner_password=cfg("OWNER_PASSWORD","owner-demo" if demo else "")
+if not demo and (payment_mode!="simulation" or len(owner_password)<16 or owner_password.startswith("REPLACE") or not base.startswith("https://") or "YOUR-APP" in base):
+    st.error("Configuration incomplete. Supply an initial OWNER_PASSWORD (at least 16 characters), HTTPS APP_URL and PAYMENT_MODE=simulation.")
     st.stop()
 
 @st.cache_resource
-def connect(url,restaurant,name,seed):
-    d=DiningStore(url,path="smart_dine_v2_demo.db")
-    d.init(restaurant,name,seed)
+def connect(url,restaurant,name,seed,_owner_password):
+    d=V3Store(url,path="smart_dine_v2_demo.db")
+    examples=[("kitchen","Kitchen",cfg("KITCHEN_PASSWORD","kitchen-demo")),("billing","Cashier",cfg("BILLING_PASSWORD","billing-demo"))] if not url else None
+    d.init_v3(restaurant,name,seed,_owner_password,examples)
     return d
 
 def database_error_hint(exc):
@@ -195,7 +197,7 @@ def database_error_hint(exc):
         return "DB11 — Database configuration contains an invalid value."
     return "DB12 — Database initialization failed for another reason."
 
-try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true")
+try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true",owner_password)
 except Exception as exc:
     st.error("Database connection or schema setup failed.")
     st.info(database_error_hint(exc))
@@ -362,6 +364,9 @@ def track(k, *, inline=False, show_return=True):
             error=st.session_state.pop("payment_error",None)
             if error and error[0]==k:
                 st.error(error[1])
+            if takeaway and not busy and not o.get("checkout_closed"):
+                st.caption("You can also pay at the counter and ask staff to record the demo payment.")
+                if st.button("Check counter payment",key="counter_refresh_"+k): st.rerun()
             if busy:
                 st.info("Processing your request…")
             elif st.session_state.get("cancelled_payment")==k:
@@ -623,30 +628,27 @@ def customer(t):
         st.number_input("Guests in your party",1,30,key="party",disabled=locked)
         if not current and not queued:
             customer_service_bell(tkn)
-    filter_a,filter_b=st.columns([2,1])
-    search=filter_a.text_input("Search dishes",placeholder="Try biryani or brownie",key="search_"+tkn).strip().lower()
-    cats=["All"]+sorted({i["category"] for i in items})
-    cat=filter_b.selectbox("Category",cats,key="category_"+tkn)
     st.button("Refresh availability",key="refresh_"+tkn)
-    st.caption("Availability is checked again at checkout and test payment. Uploaded restaurant photos are shown when available; other photos are illustrative.")
+    st.caption("Availability is checked again at checkout and test payment. Uploaded restaurant photos are shown when available.")
     if not locked:
         st.session_state.checkout_menu_ids={m["id"] for m in items}
-    visible=[m for m in items if m["id"] in st.session_state.get("checkout_menu_ids",lookup) and (cat=="All" or m["category"]==cat) and (not search or search in (m["name"]+" "+m["description"]).lower())]
+    visible=filtered_menu([m for m in items if m["id"] in st.session_state.get("checkout_menu_ids",lookup)],"takeaway_"+tkn)
     if not items: st.info("The restaurant has no available dishes right now.")
     elif not visible: st.info("No dishes match your search.")
+    last=None
     for m in visible:
+        if last!=m["category"]:
+            last=m["category"];st.markdown("### "+last)
         with st.container(border=True):
-            picture,info=st.columns([1,2])
-            with picture: photo(m)
-            with info:
-                st.caption(m["category"])
-                st.markdown("### "+m["name"])
-                st.write(m["description"])
-                st.markdown("**"+money(m["price_paise"])+"**")
+            info,picture=st.columns([2,1])
+            with info: dish_details(m)
+            with picture:
+                photo(m)
                 key="qty_"+tkn+"_"+m["id"]
-                # Initialize before creating the widget; retain cart across filters.
                 st.session_state[key]=cart.get(m["id"],0)
-                st.number_input("Quantity · "+m["name"],min_value=0,max_value=min(max(m["stock"],cart.get(m["id"],0)),100),step=1,key=key,disabled=locked,on_change=set_quantity,args=(m["id"],key))
+                st.number_input("Quantity · "+m["name"],min_value=0,max_value=min(max(m["stock"],cart.get(m["id"],0)),100),step=1,key=key,disabled=locked,on_change=set_quantity,args=(m["id"],key),label_visibility="collapsed")
+                if not cart.get(m["id"]) and not locked:
+                    st.button("ADD +",key="add_"+tkn+"_"+m["id"],use_container_width=True,on_click=lambda mid=m["id"]: st.session_state.cart.update({mid:1}))
     if current:
         @st.dialog("Your order and test payment",dismissible=False)
         def payment_dialog():
@@ -667,6 +669,7 @@ def customer(t):
         payment_dialog()
         return
 
+    if not locked: recommendations(items,cart,"takeaway_"+tkn,lambda mid:st.session_state.cart.update({mid:1}))
     st.subheader("🛒 Your order")
     total=0
     if not cart: st.info("Choose a quantity on any dish to add it to your cart.")
@@ -716,39 +719,52 @@ def customer(t):
     food_photo_credits()
 
 def staff_login():
-    if not st.session_state.get("role"):
+    session=st.session_state.get("staff_session")
+    try: actor=db.authorize(rid,session) if session else None
+    except RuleError:
+        st.session_state.pop("staff_session",None)
+        actor=None
+    if not actor:
+        st.session_state.pop("role",None)
         st.markdown(login_styles(), unsafe_allow_html=True)
         with st.container(key="sd_staff_login"):
             brand=db.branding(rid) or {"name":rname,"tagline":"","logo_b64":""}
             st.markdown(login_header(brand), unsafe_allow_html=True)
             notice()
             with st.form("staff_login"):
-                role=st.selectbox("Staff role",list(creds))
+                username=st.text_input("Username",placeholder="Enter your individual username")
                 password=st.text_input("Password",type="password",placeholder="Enter your password")
                 ok=st.form_submit_button("Sign in",type="primary",use_container_width=True)
             if ok:
-                if hmac.compare_digest(password.encode(),creds[role].encode()):
-                    st.session_state.role=role;st.rerun()
-                else: st.error("Incorrect credentials.")
+                session=db.login(rid,username,password)
+                if session:
+                    st.session_state.staff_session=session
+                    st.rerun()
+                else: st.error("Incorrect credentials or too many attempts. Try again later.")
             if demo:
-                st.caption("Local demo credentials: owner-demo / kitchen-demo / billing-demo.")
+                st.caption("Demo accounts: owner / owner-demo · kitchen / kitchen-demo · billing / billing-demo")
                 tables=db.tables(rid)
                 if tables:
                     st.link_button("Explore demo customer menu",base+"?"+urlencode({"table":tables[0]["token"]}))
             st.markdown(login_features(), unsafe_allow_html=True)
         st.stop()
-    role=st.session_state.role
-    st.sidebar.caption("SIGNED IN AS "+role.upper())
+    st.session_state.role=actor["role_name"]
+    st.session_state.staff_permissions=actor["permissions"]
+    st.sidebar.caption("SIGNED IN AS "+actor["display_name"]+" · "+actor["role_name"])
     if st.sidebar.button("Sign out"):
-        del st.session_state.role
-        st.session_state.pop("staff_workspace",None)
-        st.session_state.pop("staff_workspace_next",None)
+        db.logout(rid,session)
+        for key in ("staff_session","role","staff_permissions","staff_workspace","staff_workspace_next"): st.session_state.pop(key,None)
         st.rerun()
-    pages={"Owner":["Overview","Menu & stock","Tables & QR","Branding","Kitchen","Billing","Service bell"],"Kitchen":["Kitchen","Service bell"],"Billing":["Billing","Service bell"]}[role]
+    pages=[p for p in PAGES if set(workspace_permissions(p)).intersection(actor["permissions"])]
+    if not pages:
+        st.warning("No workspace assigned. Contact your owner.");st.stop()
     next_page=st.session_state.pop("staff_workspace_next",None)
-    if next_page in pages:
-        st.session_state["staff_workspace"]=next_page
+    if next_page in pages: st.session_state["staff_workspace"]=next_page
+    if st.session_state.get("staff_workspace") not in pages: st.session_state["staff_workspace"]=pages[0]
     page=st.sidebar.radio("Workspace",pages,key="staff_workspace")
+    if st.session_state.get("v3_last_workspace")!=(session,page):
+        db.record_workspace(rid,session,page)
+        st.session_state.v3_last_workspace=(session,page)
     if page in WORKSPACES:
         brand=db.branding(rid) or {"name":rname}
         st.markdown(workspace_styles(),unsafe_allow_html=True)
@@ -771,6 +787,7 @@ def overview():
         st.markdown(performance_cards(s,money),unsafe_allow_html=True)
         st.caption("Paid orders and estimated guests are based on collections for the selected date · refreshed every 5 seconds")
     st.markdown(section_header("Live dining and payment activity","Outstanding orders are current across business dates; cancelled totals are for the selected date."),unsafe_allow_html=True)
+    payment_dashboard(db,rid,d)
     pending,cancelled=s["pending_records"],s["cancelled_records"]
     cols=st.columns(3)
     cols[0].metric("Collected (selected date)",money(s["revenue"]))
@@ -785,7 +802,8 @@ def overview():
             report_table([{"Table":o["label"],"Group":o["group_id"][:8].upper(),"Order":f'Order {o["order_number"]} · #{o["id"][:8].upper()}',"Items":", ".join(f'{i["qty"]} × {i["name"]}' for i in o["items"]),"Removed from bill":money(o["total_paise"])} for o in cancelled])
     with st.container(key="sd_feature_shortcuts"):
         st.markdown(section_header("Smarter service. Simplified operations."),unsafe_allow_html=True)
-        for col,(title,description,target,photo) in zip(st.columns(3),FEATURES):
+        available_features=[f for f in FEATURES if set(workspace_permissions(f[2])).intersection(st.session_state.staff_permissions)]
+        for col,(title,description,target,photo) in zip(st.columns(3),available_features):
             with col:
                 st.markdown(feature_card(title,description,photo),unsafe_allow_html=True)
                 if st.button("Open "+title,key="feature_"+photo,use_container_width=True):
@@ -830,7 +848,7 @@ def overview():
         for m in low:
             st.markdown(stock_row(m),unsafe_allow_html=True)
         if not low: st.success("No low-stock alerts.")
-        if st.button("Open Menu & stock",key="analytics_open_stock",use_container_width=True):
+        if set(workspace_permissions("Menu & stock")).intersection(st.session_state.staff_permissions) and st.button("Open Menu & stock",key="analytics_open_stock",use_container_width=True):
             st.session_state["staff_workspace_next"]="Menu & stock"
             st.rerun()
 
@@ -932,6 +950,7 @@ def billing():
     st.markdown(section_header("Billing & payment records"),unsafe_allow_html=True)
     day=st.date_input("Business date (India)",date.fromisoformat(today()),key="bill_date").isoformat()
     staff_bills(db,rid,day)
+    takeaway_collections(db,rid)
     snapshot=db.stats(rid,day)
     orders=snapshot["records"]
     cols=st.columns(3)
@@ -940,6 +959,7 @@ def billing():
     cols[2].metric("Cancelled (not charged)",money(snapshot["cancelled_total"]))
     st.caption("Collections and cancellations: selected date. Outstanding: all currently open unpaid groups.")
     revenue_channels(orders)
+    payment_dashboard(db,rid,day)
     if not orders: st.info("No paid test receipts yet.")
     else:
         st.markdown(section_header("Table-wise and takeaway daily collections"),unsafe_allow_html=True)
@@ -965,17 +985,32 @@ def billing():
 
 
 def inventory():
+    if "menu" not in st.session_state.staff_permissions:
+        items=db.menu(rid,photos=True)
+        st.subheader("Stock quantities")
+        st.markdown(stock_totals(items),unsafe_allow_html=True)
+        stock_editor(items)
+        return
     st.markdown(section_header("Menu & Inventory","Add or edit menu items, prices and photos"),unsafe_allow_html=True)
     if st.session_state.pop("inventory_saved",False): st.success("Dish saved successfully.")
     st.caption("Stock at zero is automatically hidden from the customer menu. Changes apply to future orders.")
+    categories=categories_ui(db,rid)
+    st.divider()
     items=db.menu(rid,photos=True)
     st.markdown(stock_totals(items),unsafe_allow_html=True)
     chosen=st.selectbox("Select a dish to edit",["new"]+[m["id"] for m in items],format_func=lambda x:"＋ Add a new dish" if x=="new" else next(m["name"]+" · "+str(m["stock"])+" in stock" for m in items if m["id"]==x))
     m=next((m for m in items if m["id"]==chosen),None)
+    if not categories:
+        st.info("Create a menu category first.");return
     with st.form("item_"+chosen,clear_on_submit=True):
         if m: st.info(f'Current stock: {m["stock"]} portions')
         name=st.text_input("Dish name",m["name"] if m else "")
-        cat=st.text_input("Category",m["category"] if m else "Mains")
+        cats=[x["name"] for x in categories]
+        cat=st.selectbox("Category",cats,index=cats.index(m["category"]) if m and m["category"] in cats else 0)
+        diet=st.selectbox("Dietary type",list(DIETS),index=list(DIETS).index(m.get("diet","UNSPECIFIED")) if m else 0,format_func=lambda k:DIETS[k])
+        featured=st.checkbox("Restaurant recommended",value=bool(m.get("featured",0)) if m else False)
+        pair_options={x["id"]:x["name"] for x in items if x["id"]!=chosen}
+        recommend_ids=st.multiselect("Recommend alongside this dish",list(pair_options),default=[x for x in (m or {}).get("recommend_ids",[]) if x in pair_options],format_func=lambda x:pair_options[x],max_selections=6)
         desc=st.text_area("Description",m["description"] if m else "")
         p=st.number_input("Price (₹)",min_value=0.0,value=m["price_paise"]/100 if m else 0.0,step=1.0)
         stock=st.number_input("Stock adjustment (+ add / − remove)" if m else "Initial stock",min_value=-100000 if m else 0,max_value=100000,value=0,step=1)
@@ -989,10 +1024,13 @@ def inventory():
                 if upload and remove:
                     raise RuleError("Choose either replacement or removal, not both.")
                 image=encode_image(upload.getvalue()) if upload else ("" if remove else None)
-                db.save_item(rid,name,cat,desc,int((Decimal(str(p))*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP)),int(stock),m["id"] if m else None,active,photo_b64=image)
+                db.save_item(rid,name,cat,desc,int((Decimal(str(p))*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP)),int(stock),m["id"] if m else None,active,photo_b64=image,diet=diet,featured=featured,recommend_ids=recommend_ids)
                 st.session_state["inventory_saved"]=True
                 st.rerun()
             except Exception as e: fail(e)
+    stock_editor(items)
+
+def stock_editor(items):
     st.markdown(section_header("Quick Stock Editor","Set exact portions available"),unsafe_allow_html=True)
     st.caption("Set the exact available quantity for an existing dish. This does not change its price, description or photo.")
     if st.session_state.pop("stock_saved",False): st.success("Stock quantity updated successfully.")
@@ -1086,14 +1124,15 @@ elif st.query_params.get("order"):
     hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
-    staff_service_panel()
-    render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page}[page]
+    db=db.staff(rid,st.session_state.staff_session)
+    if "service" in st.session_state.staff_permissions: staff_service_panel()
+    render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page,"User & roles":lambda:role_users_ui(db,rid),"Audit log":lambda:audit_ui(db,rid)}[page]
     if page in WORKSPACES:
         with st.container(key="sd_workspace"):
             render()
     else:
         render()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V2.6 dining status/cancellation · DEVELOPMENT DEMO")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V3.0 restaurant management · DEVELOPMENT DEMO")
 
 
 

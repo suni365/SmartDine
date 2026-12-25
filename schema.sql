@@ -129,3 +129,60 @@ CREATE TABLE IF NOT EXISTS dining_bill_requests (
  group_id TEXT PRIMARY KEY REFERENCES dining_groups(id),
  request_id TEXT NOT NULL UNIQUE
 );
+
+-- SmartDine V3: additive restaurant-scoped staff, catalogue and payment records.
+CREATE TABLE IF NOT EXISTS staff_roles (
+ restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ name TEXT NOT NULL, permissions TEXT NOT NULL,
+ PRIMARY KEY(restaurant_id,name)
+);
+CREATE TABLE IF NOT EXISTS staff_users (
+ id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ username TEXT NOT NULL, display_name TEXT NOT NULL, role_name TEXT NOT NULL,
+ password_hash TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)),
+ UNIQUE(restaurant_id,username),
+ FOREIGN KEY(restaurant_id,role_name) REFERENCES staff_roles(restaurant_id,name)
+);
+CREATE TABLE IF NOT EXISTS staff_sessions (
+ token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES staff_users(id),
+ expires_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_login_limits (
+ restaurant_id TEXT NOT NULL REFERENCES restaurants(id), username TEXT NOT NULL,
+ window_start BIGINT NOT NULL, failures INTEGER NOT NULL,
+ PRIMARY KEY(restaurant_id,username)
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+ id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ actor_id TEXT, actor_name TEXT NOT NULL, role_name TEXT NOT NULL,
+ action TEXT NOT NULL, entity_id TEXT NOT NULL, occurred_at TEXT NOT NULL,
+ old_value TEXT NOT NULL, new_value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_restaurant_time ON audit_log(restaurant_id,occurred_at);
+CREATE TABLE IF NOT EXISTS menu_categories (
+ restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+ active INTEGER NOT NULL CHECK(active IN (0,1)),
+ PRIMARY KEY(restaurant_id,name)
+);
+CREATE TABLE IF NOT EXISTS menu_item_metadata (
+ item_id TEXT PRIMARY KEY REFERENCES menu(id),
+ diet TEXT NOT NULL CHECK(diet IN ('UNSPECIFIED','VEG','NON_VEG','VEGAN')),
+ featured INTEGER NOT NULL CHECK(featured IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS payment_entries (
+ id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ bill_type TEXT NOT NULL CHECK(bill_type IN ('GROUP','ORDER')),
+ bill_id TEXT NOT NULL, line_no INTEGER NOT NULL,
+ method TEXT NOT NULL, amount_paise INTEGER NOT NULL CHECK(amount_paise >= 0),
+ source TEXT NOT NULL CHECK(source IN ('SIMULATION','STAFF_DEMO')),
+ collected_at TEXT NOT NULL, business_date TEXT NOT NULL,
+ UNIQUE(bill_type,bill_id,line_no)
+);
+CREATE INDEX IF NOT EXISTS payment_restaurant_day ON payment_entries(restaurant_id,business_date);
+CREATE TABLE IF NOT EXISTS menu_item_pairs (
+ item_id TEXT NOT NULL REFERENCES menu(id),
+ recommended_id TEXT NOT NULL REFERENCES menu(id),
+ PRIMARY KEY(item_id,recommended_id),
+ CHECK(item_id<>recommended_id)
+);

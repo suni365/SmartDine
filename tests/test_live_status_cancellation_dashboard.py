@@ -105,7 +105,7 @@ class Workspaces(unittest.TestCase):
                         return next(x.value for x in at.metric if x.label==label)
                     self.assertEqual(metric(phone,"Current group subtotal"),money(expected+removed))
                     staff=AppTest.from_file(str(APP)).run(timeout=25)
-                    staff.text_input[0].set_value("owner-test")
+                    staff.text_input[0].set_value("owner"); staff.text_input[1].set_value("owner-test")
                     staff.button[0].click().run(timeout=25)
                     self.assertFalse(staff.exception)
                     self.assertEqual(metric(staff,"Outstanding group bills (live)"),money(expected+removed))

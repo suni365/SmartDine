@@ -42,7 +42,7 @@ class AnalyticsPresentation(unittest.TestCase):
                     "APP_URL":"http://localhost:8501","PAYMENT_MODE":"simulation"}),patch.object(st,"secrets",{}):
                     st.cache_resource.clear()
                     at=AppTest.from_file(str(APP)).run(timeout=25)
-                    at.text_input[0].set_value("owner-test")
+                    at.text_input[0].set_value("owner"); at.text_input[1].set_value("owner-test")
                     at.button[0].click().run(timeout=25)
                     self.assertFalse(at.exception)
                     self.assertTrue(any("Seven-day sales trend" in m.value for m in at.markdown))
