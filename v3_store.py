@@ -19,7 +19,7 @@ PERMISSIONS = {
     "overview": "Revenue dashboard", "menu": "Menu editing and pricing", "stock": "Stock quantity only",
     "tables": "Tables and QR", "branding": "Restaurant branding",
     "kitchen": "Kitchen orders", "billing": "Billing and collections",
-    "service": "Customer service bell", "audit": "Audit log",
+    "service": "Customer service bell", "audit": "Audit log", "ai": "AI Business Assistant",
 }
 DEFAULT_ROLES = {
     "Owner": tuple(PERMISSIONS) + ("users",),
@@ -33,7 +33,7 @@ DEFAULT_ROLES = {
 PAGES = {
     "Overview": "overview", "Menu & stock": "menu", "Tables & QR": "tables",
     "Branding": "branding", "Kitchen": "kitchen", "Billing": "billing",
-    "Service bell": "service", "User & roles": "users", "Audit log": "audit",
+    "Service bell": "service", "User & roles": "users", "Audit log": "audit", "AI Copilot": "ai",
 }
 def workspace_permissions(page):
     return ("menu","stock") if page=="Menu & stock" else (PAGES[page],)

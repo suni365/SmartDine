@@ -4,3 +4,4 @@ qrcode[pil]>=7.4,<9
 pandas>=2,<4
 Pillow>=10,<13
 reportlab>=4,<5
+openai>=1.95,<3

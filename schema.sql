@@ -186,3 +186,21 @@ CREATE TABLE IF NOT EXISTS menu_item_pairs (
  PRIMARY KEY(item_id,recommended_id),
  CHECK(item_id<>recommended_id)
 );
+
+-- V3.1: deployment-controlled subscription entitlements and bounded AI usage.
+CREATE TABLE IF NOT EXISTS restaurant_ai_plans (
+ restaurant_id TEXT PRIMARY KEY REFERENCES restaurants(id),
+ plan TEXT NOT NULL CHECK(plan IN ('PRO','AI_PRO')),
+ daily_limit INTEGER NOT NULL CHECK(daily_limit BETWEEN 1 AND 500),
+ monthly_limit INTEGER NOT NULL CHECK(monthly_limit BETWEEN 1 AND 10000)
+);
+CREATE TABLE IF NOT EXISTS ai_usage (
+ id TEXT PRIMARY KEY, restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+ actor_id TEXT NOT NULL REFERENCES staff_users(id),
+ business_date TEXT NOT NULL, created_at TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('RESERVED','COMPLETED','FAILED')),
+ input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens>=0),
+ output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
+ calls INTEGER NOT NULL DEFAULT 0 CHECK(calls BETWEEN 0 AND 2)
+);
+CREATE INDEX IF NOT EXISTS ai_restaurant_day ON ai_usage(restaurant_id,business_date);

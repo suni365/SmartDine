@@ -12,6 +12,8 @@ import streamlit as st
 from streamlit.components.v1 import html as component_html
 from dining import DiningStore
 from v3_store import V3Store, PAGES, DIETS, workspace_permissions
+from business_ai import AIStore
+from ai_ui import copilot_ui
 from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations
 from dining_ui import customer_group, staff_bills, seat_settings
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
@@ -152,6 +154,8 @@ def cfg(k,default=""):
 
 dburl=cfg("SMARTDINE_V2_DEV_DATABASE_URL")
 demo=not dburl
+ai_plan=str(cfg("SMARTDINE_PLAN","AI_PRO" if demo else "PRO")).upper()
+ai_enabled=str(cfg("AI_API_ENABLED","false")).lower()=="true"
 rid=cfg("RESTAURANT_ID","demo-restaurant")
 rname=cfg("RESTAURANT_NAME","AIOLUTION Kitchen")
 _app_url=urlsplit(cfg("APP_URL","http://localhost:8501").strip())
@@ -163,10 +167,11 @@ if not demo and (payment_mode!="simulation" or len(owner_password)<16 or owner_p
     st.stop()
 
 @st.cache_resource
-def connect(url,restaurant,name,seed,_owner_password):
-    d=V3Store(url,path="smart_dine_v2_demo.db")
+def connect(url,restaurant,name,seed,_owner_password,plan,daily,monthly):
+    d=AIStore(url,path="smart_dine_v2_demo.db")
     examples=[("kitchen","Kitchen",cfg("KITCHEN_PASSWORD","kitchen-demo")),("billing","Cashier",cfg("BILLING_PASSWORD","billing-demo"))] if not url else None
     d.init_v3(restaurant,name,seed,_owner_password,examples)
+    d.init_ai(restaurant,plan,daily,monthly)
     return d
 
 def database_error_hint(exc):
@@ -197,7 +202,7 @@ def database_error_hint(exc):
         return "DB11 — Database configuration contains an invalid value."
     return "DB12 — Database initialization failed for another reason."
 
-try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true",owner_password)
+try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true",owner_password,ai_plan,int(cfg("AI_DAILY_LIMIT",30)),int(cfg("AI_MONTHLY_LIMIT",500)))
 except Exception as exc:
     st.error("Database connection or schema setup failed.")
     st.info(database_error_hint(exc))
@@ -726,6 +731,7 @@ def staff_login():
         actor=None
     if not actor:
         st.session_state.pop("role",None)
+        for key in ("ai_chat","ai_evidence","ai_scope"): st.session_state.pop(key,None)
         st.markdown(login_styles(), unsafe_allow_html=True)
         with st.container(key="sd_staff_login"):
             brand=db.branding(rid) or {"name":rname,"tagline":"","logo_b64":""}
@@ -753,9 +759,11 @@ def staff_login():
     st.sidebar.caption("SIGNED IN AS "+actor["display_name"]+" · "+actor["role_name"])
     if st.sidebar.button("Sign out"):
         db.logout(rid,session)
-        for key in ("staff_session","role","staff_permissions","staff_workspace","staff_workspace_next"): st.session_state.pop(key,None)
+        for key in ("staff_session","role","staff_permissions","staff_workspace","staff_workspace_next","ai_chat","ai_evidence","ai_scope","ai_consent"): st.session_state.pop(key,None)
         st.rerun()
-    pages=[p for p in PAGES if set(workspace_permissions(p)).intersection(actor["permissions"])]
+    plan=db.subscription(rid,session)["plan"]
+    st.sidebar.caption("Plan: "+("AI Pro" if plan=="AI_PRO" else "Pro"))
+    pages=[p for p in PAGES if set(workspace_permissions(p)).intersection(actor["permissions"]) and (p!="AI Copilot" or plan=="AI_PRO")]
     if not pages:
         st.warning("No workspace assigned. Contact your owner.");st.stop()
     next_page=st.session_state.pop("staff_workspace_next",None)
@@ -770,7 +778,7 @@ def staff_login():
         st.markdown(workspace_styles(),unsafe_allow_html=True)
         st.markdown(workspace_header(page,brand),unsafe_allow_html=True)
         notice()
-    elif page!="Overview":
+    elif page not in ("Overview","AI Copilot"):
         hero("Restaurant command centre.","Operations, insights and service in sync.")
         notice()
     return page
@@ -1124,15 +1132,16 @@ elif st.query_params.get("order"):
     hero("Track your order.","Your food journey, live.",o["restaurant_id"] if o else rid);notice();install_checkout_guard();track(st.query_params["order"])
 else:
     page=staff_login()
+    ai_db=db
     db=db.staff(rid,st.session_state.staff_session)
     if "service" in st.session_state.staff_permissions: staff_service_panel()
-    render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page,"User & roles":lambda:role_users_ui(db,rid),"Audit log":lambda:audit_ui(db,rid)}[page]
+    render={"Overview":overview,"Kitchen":kitchen,"Billing":billing,"Menu & stock":inventory,"Tables & QR":tables_ui,"Branding":branding_ui,"Service bell":service_page,"User & roles":lambda:role_users_ui(db,rid),"Audit log":lambda:audit_ui(db,rid),"AI Copilot":lambda:copilot_ui(ai_db,rid,st.session_state.staff_session,ai_enabled,cfg("OPENAI_API_KEY"),cfg("AI_MODEL","gpt-5.4-mini"))}[page]
     if page in WORKSPACES:
         with st.container(key="sd_workspace"):
             render()
     else:
         render()
-st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V3.0 restaurant management · DEVELOPMENT DEMO")
+st.caption("AIOLUTION Smart Dine · Created by Sunita Kumari Panicker · V3.1 AI Copilot · DEVELOPMENT DEMO")
 
 
 

@@ -59,7 +59,7 @@ class StaffLogin(unittest.TestCase):
 
     def test_roles_and_signout(self):
         expected = {
-            "Owner": ["Overview", "Menu & stock", "Tables & QR", "Branding", "Kitchen", "Billing", "Service bell", "User & roles", "Audit log"],
+            "Owner": ["Overview", "Menu & stock", "Tables & QR", "Branding", "Kitchen", "Billing", "Service bell", "User & roles", "Audit log", "AI Copilot"],
             "Kitchen": ["Kitchen", "Service bell"],
             "Billing": ["Billing", "Service bell"],
         }
@@ -74,6 +74,21 @@ class StaffLogin(unittest.TestCase):
                 self.assertFalse(at.exception)
                 self.assertNotIn("role", at.session_state)
                 self.assertEqual(at.text_input[0].label, "Username")
+
+    def test_ai_copilot_demo_and_pro_plan(self):
+        at=self.sign_in(self.start(),"Owner","owner-test")
+        at.sidebar.radio[0].set_value("AI Copilot").run(timeout=20)
+        self.assertFalse(at.exception)
+        self.assertEqual([t.label for t in at.tabs],["Ask SmartDine","Data explorer"])
+        next(b for b in at.button if b.label=="Analyse live data").click().run(timeout=20)
+        self.assertFalse(at.exception)
+        self.assertTrue(any(m.label=="Overall result" and m.value=="₹0.00" for m in at.metric))
+        self.assertFalse(any(b.label=="Ask SmartDine" for b in at.button))
+        with patch.dict(os.environ,{"SMARTDINE_PLAN":"PRO"}):
+            st.cache_resource.clear()
+            at=self.sign_in(self.start(),"Owner","owner-test")
+            self.assertFalse(at.exception)
+            self.assertNotIn("AI Copilot",at.sidebar.radio[0].options)
 
     def test_markup_escape_and_bundled_background(self):
         header = login_header({"name": "<script>alert(1)</script>", "tagline": "<b>Test</b>"})
