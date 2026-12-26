@@ -28,10 +28,13 @@ class Store:
     @contextmanager
     def tx(self, write=False):
         if self.url:
+            db_startup_step = "postgres_driver"
             import psycopg
             from psycopg.rows import dict_row
+            db_startup_step = "postgres_connect"
             raw = psycopg.connect(self.url, row_factory=dict_row, connect_timeout=10)
         else:
+            db_startup_step = "sqlite_connect"
             raw = sqlite3.connect(self.path, timeout=15)
             raw.row_factory = sqlite3.Row
             raw.execute("PRAGMA foreign_keys=ON")
@@ -39,8 +42,11 @@ class Store:
                 raw.execute("BEGIN IMMEDIATE")
         try:
             if self.url:
+                db_startup_step = "set_search_path"
                 raw.execute("SET search_path TO smart_dine")
+            db_startup_step = "transaction_body"
             yield raw
+            db_startup_step = "transaction_commit"
             raw.commit()
         except Exception:
             raw.rollback()
@@ -55,16 +61,24 @@ class Store:
         r = self.q(c,sql,params).fetchone()
         return dict(r) if r else None
     def init(self, restaurant_id, name, seed=False):
+        db_startup_step = "open_transaction"
+        schema_statement = 0
         with self.tx(True) as c:
             if self.url:
+                db_startup_step = "create_schema"
                 self.q(c,"CREATE SCHEMA IF NOT EXISTS smart_dine")
-            for statement in Path(__file__).with_name("schema.sql").read_text().split(";"):
+            db_startup_step = "read_schema_file"
+            for schema_statement, statement in enumerate(Path(__file__).with_name("schema.sql").read_text().split(";"), 1):
                 if statement.strip():
+                    db_startup_step = "execute_schema_statement"
                     self.q(c,statement)
+            db_startup_step = "insert_restaurant"
             new = self.q(c,"INSERT INTO restaurants VALUES (?,?) ON CONFLICT(id) DO NOTHING",(restaurant_id,name)).rowcount
             if new and seed:
+                db_startup_step = "seed_tables"
                 for n in range(1,7):
                     self.q(c,"INSERT INTO dining_tables VALUES (?,?,?,?)",(ident(),restaurant_id,f"Table {n:02d}",token()))
+                db_startup_step = "seed_menu"
                 for name,cat,desc,price,stock in [
                     ("Paneer Tikka","Starters","Tandoor-grilled paneer, peppers & spices",22900,20),
                     ("Crispy Gobi","Starters","Golden cauliflower with house seasoning",15900,18),
@@ -76,6 +90,7 @@ class Store:
                     ("Chocolate Brownie","Desserts","Warm brownie with chocolate sauce",13900,10),
                 ]:
                     self.q(c,"INSERT INTO menu VALUES (?,?,?,?,?,?,?,1)",(ident(),restaurant_id,name,cat,desc,price,stock))
+            db_startup_step = "transaction_commit"
     def table(self, t):
         with self.tx() as c:
             return self.one(c,"SELECT t.*,r.name AS restaurant_name, CASE WHEN p.table_id IS NULL THEN 'DINE_IN' ELSE 'TAKEAWAY' END AS order_type FROM dining_tables t JOIN restaurants r ON r.id=t.restaurant_id LEFT JOIN takeaway_points p ON p.table_id=t.id WHERE t.token=?",(t,))
@@ -365,3 +380,31 @@ class Store:
                 "revenue":sum(o["total_paise"] for o in orders),
                 "items":sum(dishes.values()),"dishes":dishes,"records":orders}
 
+
+
+_SCHEMA_STEPS = {
+    "open_transaction", "postgres_driver", "postgres_connect", "sqlite_connect",
+    "set_search_path", "create_schema", "read_schema_file",
+    "execute_schema_statement", "insert_restaurant", "seed_tables", "seed_menu",
+    "transaction_commit",
+}
+
+def schema_startup_detail(exc):
+    """Return only fixed startup markers and a statement ordinal, never SQL or data."""
+    operation, statement_number = "unknown", 0
+    tb = exc.__traceback__
+    init_code = Store.init.__code__
+    tx_code = Store.tx.__wrapped__.__code__
+    while tb is not None:
+        frame = tb.tb_frame
+        if frame.f_code is init_code or frame.f_code is tx_code:
+            step = frame.f_locals.get("db_startup_step")
+            if type(step) is str and step in _SCHEMA_STEPS:
+                operation = step
+                statement_number = 0
+                if step == "execute_schema_statement":
+                    ordinal = frame.f_locals.get("schema_statement")
+                    if type(ordinal) is int and 1 <= ordinal <= 10000:
+                        statement_number = ordinal
+        tb = tb.tb_next
+    return operation, str(statement_number) if statement_number else "none"

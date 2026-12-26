@@ -17,7 +17,7 @@ from business_ai import AIStore
 from ai_ui import copilot_ui
 from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations
 from dining_ui import customer_group, staff_bills, seat_settings
-from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today
+from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today, schema_startup_detail
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
 from login_presentation import login_styles, login_header, login_features
 from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
@@ -181,7 +181,8 @@ class StartupFailure(Exception):
                     break
                 tb = tb.tb_next
         self.stage = stage
-        self.hint = database_error_hint(exc)
+        self.operation, self.statement_number = schema_startup_detail(exc)
+        self.hint = database_error_hint(exc, self.operation)
         if stage == "ai_subscription" and isinstance(exc, RuleError):
             self.hint = "DB13 — Invalid AI subscription plan or quota configuration."
         self.exception_type = type(exc).__name__
@@ -205,7 +206,7 @@ def connect(url,restaurant,name,seed,_owner_password,plan,daily,monthly):
     startup_step("ai_subscription", d.init_ai, restaurant,plan,daily,monthly)
     return d
 
-def database_error_hint(exc):
+def database_error_hint(exc, operation="unknown"):
     # Never display or log raw exception text: it can contain connection secrets.
     state = getattr(exc, "sqlstate", None)
     msg = str(exc).lower()
@@ -229,6 +230,13 @@ def database_error_hint(exc):
         return "DB09 — Database TLS connection failed. Check the SSL configuration."
     if state and state.startswith(("42", "23")):
         return "DB10 — Database schema setup failed. Check existing schema and permissions."
+    if not state and type(exc).__name__ == "ProgrammingError":
+        if operation == "postgres_connect":
+            return "DB14 — PostgreSQL driver rejected connection setup. Check the complete Session pooler URI without exposing its password."
+        if ("placeholder" in msg and ("query" in msg or "parameter" in msg)) or "can't adapt type" in msg or "cannot adapt type" in msg:
+            return "DB15 — PostgreSQL driver rejected SQL parameter binding."
+        if operation in ("create_schema", "execute_schema_statement", "insert_restaurant", "seed_tables", "seed_menu"):
+            return "DB16 — PostgreSQL driver rejected a schema initialization operation before providing SQLSTATE."
     if isinstance(exc, ValueError):
         return "DB11 — Database configuration contains an invalid value."
     return "DB12 — Database initialization failed for another reason."
@@ -238,12 +246,13 @@ def report_startup_failure(failure):
     print(
         f"SMARTDINE_STARTUP_ERROR stage={failure.stage} "
         f"code={failure.hint.split(' ', 1)[0]} "
-        f"exception_type={failure.exception_type} sqlstate={failure.sqlstate}",
+        f"exception_type={failure.exception_type} sqlstate={failure.sqlstate} "
+        f"operation={failure.operation} statement={failure.statement_number}",
         flush=True,
     )
     st.error("Database connection or schema setup failed.")
     st.info(failure.hint)
-    st.caption(f"Initialization stage: {failure.stage}")
+    st.caption(f"Initialization stage: {failure.stage} · Operation: {failure.operation} · Statement: {failure.statement_number}")
     st.stop()
 
 try:
