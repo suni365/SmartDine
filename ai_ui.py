@@ -1,13 +1,15 @@
 """Authenticated AI Copilot UI, local evidence, charts and optional browser speech."""
 import json
 from datetime import date, timedelta
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 import altair as alt
-from streamlit.components.v1 import html
+from streamlit.components.v1 import html, declare_component
 from ai_analytics import DATASETS, NUMERIC_FIELDS
 from business_ai import OpenAIProvider
 from store import RuleError, today
+from voice_input import voice_draft
 
 LABELS={"sales":"Sales and revenue","collections":"Payment collections","items":"Dish performance","orders":"Order activity","kitchen":"Kitchen performance","inventory":"Stock snapshot","audit":"Staff audit activity","service":"Service requests","pairings":"Frequently ordered together","reconciliation":"Payment reconciliation"}
 def label(s): return s.replace("_"," ").capitalize()
@@ -19,7 +21,7 @@ def format_value(value,unit):
 
 def speech(text):
     # Encode as JS string; escape all literal HTML delimiters.
-    literal=json.dumps(text[:1600],ensure_ascii=True).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
+    literal=json.dumps(text,ensure_ascii=True).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
     html('''<button id="listen" style="background:#087f70;color:white;border:0;border-radius:9px;padding:10px 18px;font:600 14px system-ui;cursor:pointer">Listen to answer</button>
 <button id="stop" style="background:#f5ecd7;color:#172554;border:0;border-radius:9px;padding:10px 14px;font:600 14px system-ui;cursor:pointer">Stop</button>
 <span id="msg" style="font:13px system-ui;color:#64748b" role="status"></span>
@@ -29,7 +31,7 @@ const msg=document.getElementById("msg");
 const listen=document.getElementById("listen");
 if(!("speechSynthesis" in window)){listen.disabled=true;msg.textContent=" Speech unavailable in this browser."}
 else {
-listen.onclick=()=>{window.speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(answer);u.rate=0.95;u.onerror=()=>{msg.textContent=" Speech unavailable."};window.speechSynthesis.speak(u)};
+listen.onclick=()=>{window.speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(answer);u.rate=0.95;u.lang=/[\u0d00-\u0d7f]/u.test(answer)?"ml-IN":"en-IN";u.onerror=()=>{msg.textContent=" Speech unavailable."};window.speechSynthesis.speak(u)};
 document.getElementById("stop").onclick=()=>window.speechSynthesis.cancel();
 }
 </script>''',height=54)
@@ -105,7 +107,8 @@ def copilot_ui(store,rid,session,api_enabled,key,model):
     try: info=store.ai_info(rid,session)
     except RuleError as exc: st.warning(str(exc));return
     if st.session_state.get("ai_scope")!=(rid,session):
-        for k in ("ai_chat","ai_evidence"):st.session_state.pop(k,None)
+        for k in ("ai_chat","ai_evidence","ai_question","ai_voice_event","ai_consent"):st.session_state.pop(k,None)
+        st.session_state.ai_voice_generation=st.session_state.get("ai_voice_generation",0)+1
         st.session_state.ai_scope=(rid,session)
     st.title("✦ SmartDine AI Copilot")
     st.caption("AI Pro · Your restaurant's business intelligence")
@@ -127,8 +130,17 @@ def copilot_ui(store,rid,session,api_enabled,key,model):
         st.markdown("- What was yesterday's revenue? Compare cash, GPay and other payments.\n- Which dishes sold the most this week? Show a chart.\n- What stock needs attention? Which staff activity was recorded today?")
         if live and allowed:
             consent=st.checkbox("I understand that questions and limited aggregate data go to the AI provider.",key="ai_consent")
+            st.caption("Optional voice input uses your browser's speech recognition, which may send microphone audio to its speech service. Only the transcript becomes a draft; review it before asking. Avoid personal information.")
+            try:
+                voice_component=declare_component("smartdine_voice_question",path=str(Path(__file__).with_name("voice_capture")))
+                event=voice_component(enabled=consent,key="ai_voice_capture_"+str(st.session_state.get("ai_voice_generation",0)),default=None)
+                draft=voice_draft(event,st.session_state.get("ai_voice_event")) if consent else None
+                if draft:
+                    st.session_state.ai_voice_event,st.session_state.ai_question=draft
+            except Exception:
+                st.caption("Voice input is unavailable on this deployment. You can still type your question.")
             with st.form("ai_ask_form"):
-                q=st.text_area("Ask in your own words",placeholder="Compare this week's sales by payment method",max_chars=600)
+                q=st.text_area("Ask in your own words",placeholder="Compare this week's sales by payment method",max_chars=600,key="ai_question")
                 submit=st.form_submit_button("Ask SmartDine",type="primary",disabled=not consent)
             if submit:
                 previous=st.session_state.get("ai_chat",{}).get("queries",[])
@@ -145,6 +157,7 @@ def copilot_ui(store,rid,session,api_enabled,key,model):
                     st.markdown("**AI interpretation**")
                     st.text(response["answer"])
                     speech(response["answer"])
+                    st.caption("Playback uses your browser or device speech service; availability varies by device and language.")
                     st.caption("Check the exact evidence below; AI explanations can contain mistakes.")
                     for result in response["results"]:result_view(result)
                 except RuleError:st.session_state.pop("ai_chat",None)
