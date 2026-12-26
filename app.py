@@ -3,6 +3,7 @@ import hashlib
 import html
 import io
 import os
+import re
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
 from urllib.parse import urlencode, quote, urlsplit, urlunsplit
@@ -166,12 +167,42 @@ if not demo and (payment_mode!="simulation" or len(owner_password)<16 or owner_p
     st.error("Configuration incomplete. Supply an initial OWNER_PASSWORD (at least 16 characters), HTTPS APP_URL and PAYMENT_MODE=simulation.")
     st.stop()
 
+class StartupFailure(Exception):
+    """Only sanitized, fixed diagnostic metadata crosses the cache boundary."""
+    def __init__(self, stage, exc):
+        # Store.init is called via super() from init_v3. Identify that phase
+        # using frame metadata only, never format or print the traceback.
+        if stage == "v3_staff_setup":
+            tb = exc.__traceback__
+            while tb is not None:
+                code = tb.tb_frame.f_code
+                if os.path.basename(code.co_filename) == "store.py" and code.co_name == "init":
+                    stage = "database_schema"
+                    break
+                tb = tb.tb_next
+        self.stage = stage
+        self.hint = database_error_hint(exc)
+        if stage == "ai_subscription" and isinstance(exc, RuleError):
+            self.hint = "DB13 — Invalid AI subscription plan or quota configuration."
+        self.exception_type = type(exc).__name__
+        state = getattr(exc, "sqlstate", None)
+        self.sqlstate = state if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) else "none"
+        super().__init__(self.hint)
+
+def startup_step(stage, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except StartupFailure:
+        raise
+    except Exception as exc:
+        raise StartupFailure(stage, exc) from None
+
 @st.cache_resource
 def connect(url,restaurant,name,seed,_owner_password,plan,daily,monthly):
-    d=AIStore(url,path="smart_dine_v2_demo.db")
+    d=startup_step("store_creation", AIStore, url, path="smart_dine_v2_demo.db")
     examples=[("kitchen","Kitchen",cfg("KITCHEN_PASSWORD","kitchen-demo")),("billing","Cashier",cfg("BILLING_PASSWORD","billing-demo"))] if not url else None
-    d.init_v3(restaurant,name,seed,_owner_password,examples)
-    d.init_ai(restaurant,plan,daily,monthly)
+    startup_step("v3_staff_setup", d.init_v3, restaurant,name,seed,_owner_password,examples)
+    startup_step("ai_subscription", d.init_ai, restaurant,plan,daily,monthly)
     return d
 
 def database_error_hint(exc):
@@ -202,11 +233,26 @@ def database_error_hint(exc):
         return "DB11 — Database configuration contains an invalid value."
     return "DB12 — Database initialization failed for another reason."
 
-try: db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true",owner_password,ai_plan,int(cfg("AI_DAILY_LIMIT",30)),int(cfg("AI_MONTHLY_LIMIT",500)))
-except Exception as exc:
+def report_startup_failure(failure):
+    # No raw exception, traceback, connection URI, query or configuration value.
+    print(
+        f"SMARTDINE_STARTUP_ERROR stage={failure.stage} "
+        f"code={failure.hint.split(' ', 1)[0]} "
+        f"exception_type={failure.exception_type} sqlstate={failure.sqlstate}",
+        flush=True,
+    )
     st.error("Database connection or schema setup failed.")
-    st.info(database_error_hint(exc))
+    st.info(failure.hint)
+    st.caption(f"Initialization stage: {failure.stage}")
     st.stop()
+
+try:
+    daily, monthly = int(cfg("AI_DAILY_LIMIT",30)), int(cfg("AI_MONTHLY_LIMIT",500))
+    db=connect(dburl,rid,rname,demo or str(cfg("SEED_DEMO_DATA","false")).lower()=="true",owner_password,ai_plan,daily,monthly)
+except StartupFailure as failure:
+    report_startup_failure(failure)
+except Exception as exc:
+    report_startup_failure(StartupFailure("configuration_or_cache", exc))
 
 def money(n): return f"₹{n/100:,.2f}"
 def kpi(target,label,value,tone="teal"):
