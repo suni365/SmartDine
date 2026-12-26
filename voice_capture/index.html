@@ -22,7 +22,9 @@
   <label for="language">Voice language</label>
   <select id="language"><option value="en-IN">English (India)</option><option value="ml-IN">മലയാളം</option></select>
   <button id="start" type="button">🎙 Speak question</button>
-  <button id="stop" class="secondary" type="button" disabled>Stop</button>
+  <button id="stop" class="secondary" type="button" disabled>Stop listening</button>
+  <button id="stop-speech" class="secondary" type="button" disabled>Stop speaking</button>
+  <label><input id="mute" type="checkbox"> Mute answer</label>
 </div>
 <p id="status" role="status" aria-live="polite">Your transcript will appear in the question box. Review it before submitting.</p>
 <script src="capture.js"></script>

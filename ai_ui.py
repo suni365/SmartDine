@@ -1,5 +1,6 @@
 """Authenticated AI Copilot UI, local evidence, charts and optional browser speech."""
 import json
+from time import monotonic
 from datetime import date, timedelta
 from pathlib import Path
 import pandas as pd
@@ -9,7 +10,7 @@ from streamlit.components.v1 import html, declare_component
 from ai_analytics import DATASETS, NUMERIC_FIELDS
 from business_ai import OpenAIProvider
 from store import RuleError, today
-from voice_input import voice_draft
+from voice_input import voice_draft, should_submit_voice
 
 LABELS={"sales":"Sales and revenue","collections":"Payment collections","items":"Dish performance","orders":"Order activity","kitchen":"Kitchen performance","inventory":"Stock snapshot","audit":"Staff audit activity","service":"Service requests","pairings":"Frequently ordered together","reconciliation":"Payment reconciliation"}
 def label(s): return s.replace("_"," ").capitalize()
@@ -107,7 +108,7 @@ def copilot_ui(store,rid,session,api_enabled,key,model):
     try: info=store.ai_info(rid,session)
     except RuleError as exc: st.warning(str(exc));return
     if st.session_state.get("ai_scope")!=(rid,session):
-        for k in ("ai_chat","ai_evidence","ai_question","ai_voice_event","ai_consent"):st.session_state.pop(k,None)
+        for k in ("ai_chat","ai_evidence","ai_question","ai_voice_event","ai_consent","ai_voice_conversation","ai_voice_done_id","ai_voice_reply_id","ai_notice","ai_elapsed"):st.session_state.pop(k,None)
         st.session_state.ai_voice_generation=st.session_state.get("ai_voice_generation",0)+1
         st.session_state.ai_scope=(rid,session)
     st.title("✦ SmartDine AI Copilot")
@@ -130,38 +131,81 @@ def copilot_ui(store,rid,session,api_enabled,key,model):
         st.markdown("- What was yesterday's revenue? Compare cash, GPay and other payments.\n- Which dishes sold the most this week? Show a chart.\n- What stock needs attention? Which staff activity was recorded today?")
         if live and allowed:
             consent=st.checkbox("I understand that questions and limited aggregate data go to the AI provider.",key="ai_consent")
-            st.caption("Optional voice input uses your browser's speech recognition, which may send microphone audio to its speech service. Only the transcript becomes a draft; review it before asking. Avoid personal information.")
+            conversation=st.checkbox("Voice conversation · automatically ask and speak",key="ai_voice_conversation",disabled=not consent)
+            conversation=bool(consent and conversation)
+            st.caption("Speaking in conversation mode submits one question and uses your AI allowance. Turn it off to review the draft first. Your browser's speech service may process microphone audio or playback remotely; avoid personal information.")
+            # Verify the previous answer before passing it to any browser component.
+            checked_response=st.session_state.get("ai_chat")
+            if checked_response:
+                try: store.verify_results(rid,session,checked_response["queries"])
+                except RuleError:
+                    st.session_state.pop("ai_chat",None)
+                    st.session_state.pop("ai_voice_reply_id",None)
+                    checked_response=None
+            reply=None
+            if conversation and checked_response and st.session_state.get("ai_voice_reply_id"):
+                reply={"id":st.session_state.ai_voice_reply_id,"text":checked_response["answer"]}
+            voice_submit=False
+            spoken_question=None
             try:
                 voice_component=declare_component("smartdine_voice_question",path=str(Path(__file__).with_name("voice_capture")))
-                event=voice_component(enabled=consent,key="ai_voice_capture_"+str(st.session_state.get("ai_voice_generation",0)),default=None)
-                draft=voice_draft(event,st.session_state.get("ai_voice_event")) if consent else None
+                event=voice_component(enabled=consent,conversation=conversation,reply=reply,
+                        done_id=st.session_state.get("ai_voice_done_id"),
+                        key="ai_voice_capture_"+str(st.session_state.get("ai_voice_generation",0)),default=None)
+                draft=voice_draft(event,st.session_state.get("ai_voice_event"))
                 if draft:
-                    st.session_state.ai_voice_event,st.session_state.ai_question=draft
+                    # Consume before calling AI, even when consent has been withdrawn.
+                    st.session_state.ai_voice_event=draft[0]
+                    if consent:
+                        st.session_state.ai_question=draft[1]
+                        voice_submit=should_submit_voice(event,draft,consent,conversation)
+                        if voice_submit: spoken_question=draft[1]
             except Exception:
                 st.caption("Voice input is unavailable on this deployment. You can still type your question.")
             with st.form("ai_ask_form"):
                 q=st.text_area("Ask in your own words",placeholder="Compare this week's sales by payment method",max_chars=600,key="ai_question")
                 submit=st.form_submit_button("Ask SmartDine",type="primary",disabled=not consent)
-            if submit:
+            if consent and (submit or voice_submit):
                 previous=st.session_state.get("ai_chat",{}).get("queries",[])
+                st.session_state.pop("ai_notice",None)
+                st.session_state.pop("ai_voice_reply_id",None)
+                started=monotonic()
+                status=st.empty()
+                stages={"planning":"Understanding your question…","retrieving":"Reading live restaurant data…","answering":"Preparing your answer…"}
+                def show_progress(stage):
+                    status.info(stages[stage])
                 try:
-                    with st.spinner("Analysing your restaurant data…"):
-                        provider=OpenAIProvider(key,model)
-                        st.session_state.ai_chat=store.ask(rid,session,q,provider,previous)
-                except RuleError as exc:st.warning(str(exc))
-                except Exception:st.error("AI is unavailable. Check the configured API service and model.")
+                    status.info("Checking your AI allowance…")
+                    provider=OpenAIProvider(key,model)
+                    st.session_state.ai_chat=store.ask(rid,session,spoken_question if voice_submit else q,provider,previous,on_progress=show_progress)
+                    st.session_state.ai_elapsed=monotonic()-started
+                    if voice_submit: st.session_state.ai_voice_reply_id=st.session_state.ai_voice_event
+                except RuleError as exc:st.session_state.ai_notice=str(exc)
+                except Exception:st.session_state.ai_notice="AI is unavailable. Check the configured API service and model."
+                finally:
+                    status.empty()
+                if voice_submit:
+                    st.session_state.ai_voice_done_id=st.session_state.ai_voice_event
+                    st.rerun()  # Send the completed answer to the same voice component; event already consumed.
+            if st.session_state.get("ai_notice"):st.warning(st.session_state.ai_notice)
             response=st.session_state.get("ai_chat")
             if response:
                 try:
-                    store.verify_results(rid,session,response["queries"])
-                    st.markdown("**AI interpretation**")
+                    if response is not checked_response: store.verify_results(rid,session,response["queries"])
+                    st.markdown("**Previous AI interpretation**" if st.session_state.get("ai_notice") else "**AI interpretation**")
                     st.text(response["answer"])
+                    if st.session_state.get("ai_elapsed") is not None:
+                        st.caption(f'Analysis and answer: {st.session_state.ai_elapsed:.1f} seconds')
                     speech(response["answer"])
                     st.caption("Playback uses your browser or device speech service; availability varies by device and language.")
                     st.caption("Check the exact evidence below; AI explanations can contain mistakes.")
                     for result in response["results"]:result_view(result)
-                except RuleError:st.session_state.pop("ai_chat",None)
-                if st.button("Clear conversation",key="ai_clear"):st.session_state.pop("ai_chat",None);st.rerun()
+                except RuleError:
+                    st.session_state.pop("ai_chat",None)
+                    st.session_state.pop("ai_voice_reply_id",None)
+                if st.button("Clear conversation",key="ai_clear"):
+                    for k in ("ai_chat","ai_voice_reply_id","ai_notice","ai_elapsed"):st.session_state.pop(k,None)
+                    st.rerun()
         elif live:st.info("Your role has no analytics datasets assigned.")
         else:st.caption("Natural-language questions will be available when the secure AI integration is enabled. Use Data explorer to test live charts now.")
     with data:explorer(store,rid,session,allowed)

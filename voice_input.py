@@ -16,3 +16,9 @@ def voice_draft(event, previous_event_id):
     if not transcript or len(transcript) > 600:
         return None
     return event_id, transcript
+
+
+def should_submit_voice(event, draft, consent, conversation_enabled):
+    """Only a fresh transcript explicitly recorded in conversation mode may spend quota."""
+    return bool(draft and consent and conversation_enabled and isinstance(event, dict)
+                and event.get("mode") == "conversation")

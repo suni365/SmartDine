@@ -65,37 +65,42 @@ class AIStore(V3Store):
             actor,_=self._entitlement(c,r,session)
             for q in queries: validate_query(q,actor["permissions"])
 
-    def _reserve(self,r,session):
+    def _reserve(self,r,session,previous=()):
         with self.tx(True) as c:
             self.one(c,"SELECT id FROM restaurants WHERE id=?"+(" FOR UPDATE" if self.url else ""),(r,))
             actor,plan=self._entitlement(c,r,session)
+            # Validate prior context before allocating quota, in this same authorized transaction.
+            for q in previous: validate_query(q,actor["permissions"])
             usage=self._usage(c,r)
             if usage["used_today"]>=plan["daily_limit"] or usage["used_month"]>=plan["monthly_limit"]:
                 raise RuleError("AI usage limit reached. Use the data explorer or try again after the limit resets.")
             uid=ident()
             self.q(c,"INSERT INTO ai_usage(id,restaurant_id,actor_id,business_date,created_at,status) VALUES (?,?,?,?,?,?)",(uid,r,actor["id"],today(),now(),"RESERVED"))
             self._audit(c,r,actor,"ai_question",uid,new={"status":"reserved"})
-            return uid
+            return uid, actor["permissions"]
 
     def _finish(self,r,uid,status,calls,tokens):
         with self.tx(True) as c:
             self.q(c,"UPDATE ai_usage SET status=?,calls=?,input_tokens=?,output_tokens=? WHERE restaurant_id=? AND id=? AND status='RESERVED'",
                    (status,calls,tokens[0],tokens[1],r,uid))
 
-    def ask(self,r,session,question,provider,previous=None):
+    def ask(self,r,session,question,provider,previous=None,on_progress=None):
         """Internal service, not exposed in the guest or staff RPC wrappers."""
         if not isinstance(question,str) or not question.strip() or len(question)>600:
             raise RuleError("Enter a question of 1–600 characters.")
         if not self.url and isinstance(provider,OpenAIProvider):
             raise RuleError("Paid AI is disabled on public SQLite demos.")
-        info=self.ai_info(r,session)
-        available={k:{a:b for a,b in v.items() if a!="permissions"} for k,v in DATASETS.items() if set(v["permissions"]).intersection(info["permissions"])}
         previous=previous or []
-        if previous:
-            self.verify_results(r,session,previous)
-        uid=self._reserve(r,session)
+        # One reservation transaction replaces duplicate entitlement and prior-query checks.
+        uid,permissions=self._reserve(r,session,previous)
+        def progress(stage):
+            if on_progress:
+                try: on_progress(stage)
+                except Exception: pass  # UI feedback cannot interfere with usage accounting.
         tokens=[0,0]; calls=0; status="FAILED"
         try:
+            available={k:{a:b for a,b in v.items() if a!="permissions"} for k,v in DATASETS.items() if set(v["permissions"]).intersection(permissions)}
+            progress("planning")
             calls+=1
             plan,usage=provider.plan(question,previous,available)
             tokens=[a+b for a,b in zip(tokens,usage)]
@@ -106,9 +111,11 @@ class AIStore(V3Store):
                 self.ai_info(r,session)
                 status="COMPLETED"
                 return {"answer":plan["clarification"][:1000] or "That information is not available in the recorded data. Please rephrase.","queries":[],"results":[]}
+            progress("retrieving")
             results=self.explore(r,session,queries)
             self.verify_results(r,session,queries)
             safe=[safe_result(x) for x in results]
+            progress("answering")
             calls+=1
             answer,usage=provider.explain(question,safe)
             tokens=[a+b for a,b in zip(tokens,usage)]
@@ -138,7 +145,7 @@ class OpenAIProvider:
         self.model=model
 
     def _request(self,instructions,payload,max_tokens,format=None):
-        args={"model":self.model,"instructions":instructions,"input":json.dumps(payload,ensure_ascii=False),
+        args={"model":self.model,"instructions":instructions,"input":json.dumps(payload,ensure_ascii=False,separators=(",",":")),
               "max_output_tokens":max_tokens,"store":False}
         if format: args["text"]={"format":{"type":"json_schema","name":"analytics_plan","strict":True,"schema":format}}
         resp=self.client.responses.create(**args)

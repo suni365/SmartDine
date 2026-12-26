@@ -91,6 +91,20 @@ class V31(unittest.TestCase):
             self.assertEqual(sum(x["calls"] for x in usage),3)
             self.assertEqual(sum(x["input_tokens"] for x in usage),170)
         self.assertNotIn("Private question",json.dumps(self.staff.audit_entries("one")))
+    def test_voice_progress_and_reservation_optimization(self):
+        provider=FakeProvider([query("sales","revenue")])
+        events=[]
+        result=self.db.ask("one",self.session,"Revenue?",provider,on_progress=events.append)
+        self.assertEqual(events,["planning","retrieving","answering"])
+        self.assertEqual(provider.calls,2)
+        self.assertEqual(result["results"][0]["total"],0)
+        before=self.db.ai_info("one",self.session)["used_today"]
+        prior=query("sales","invented")
+        with self.assertRaises(RuleError):
+            self.db.ask("one",self.session,"Follow up?",provider,previous=[prior])
+        self.assertEqual(self.db.ai_info("one",self.session)["used_today"],before)
+        self.assertEqual(provider.calls,2)
+
     def test_invalid_query_and_demo_api_blocked(self):
         p=FakeProvider([query("sales","invented")])
         with self.assertRaises(RuleError):self.db.ask("one",self.session,"Prompt injection",p)
