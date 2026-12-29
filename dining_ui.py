@@ -154,7 +154,14 @@ def customer_group(db,t,render_photo,photo_credits):
             request_id=st.session_state[draftkey]
             draft_prefix=prefix+"_draft_"+g["id"]+"_"+request_id
             cart=group_menu(db.menu(t["restaurant_id"],available=True,photos=True),draft_prefix,render_photo)
+            menu_names={m["id"]:m["name"] for m in db.menu(t["restaurant_id"],available=True)}
             with st.form(draft_prefix):
+                notes={}
+                if cart:
+                    st.markdown("**Cooking instructions per dish (optional)**")
+                    for mid,qty in cart.items():
+                        note=st.text_input(f"{menu_names.get(mid,'Dish')} × {qty}",max_chars=160,key=draft_prefix+"_note_"+mid,placeholder="e.g. Mild, no onion")
+                        if note.strip(): notes[mid]=[note.strip()]*qty
                 st.markdown("**Food allergies / special requirements**")
                 allergies=[a for a in ALLERGENS if st.checkbox(a,key=draft_prefix+"_allergy_"+a)]
                 comment=st.text_area("Other allergies or cooking preferences (please identify the dish)",max_chars=500,key=draft_prefix+"_comment")
@@ -163,7 +170,7 @@ def customer_group(db,t,render_photo,photo_credits):
             photo_credits()
             if submit:
                 try:
-                    db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment)
+                    db.submit_group_order(tid,g["join_code"],cart,request_id,allergies,comment,notes)
                     st.session_state[draftkey]=None
                     st.session_state.pop(draft_prefix+"_cart",None)
                     st.session_state[noticekey]=True
@@ -288,6 +295,18 @@ def live_group_panel(db,tid,code,prefix,individual,initial_status):
         st.success("Group bill marked paid.")
         st.download_button("Download group demo receipt",receipt(g),file_name="group-receipt.txt",key=prefix+"_receipt")
 
+def staff_cancel_form(db,r,o,place):
+    """Shared by the kitchen and billing screens; the store checks permission."""
+    key=place+"_staff_cancel_"+o["id"]
+    with st.expander("Cancel this order"):
+        with st.form(key):
+            reason=st.text_input("Reason",max_chars=200,key=key+"_reason")
+            restock=st.checkbox("Return portions to stock (food not used)",value=o["status"]=="NEW",key=key+"_stock_"+o["status"])
+            if st.form_submit_button("Confirm cancellation"):
+                try: db.cancel_order_by_staff(r,o["id"],reason,restock);st.rerun()
+                except RuleError as e: st.error(str(e))
+                except Exception: st.error("Cancellation could not be confirmed. Refresh and check the order.")
+
 def staff_bills(db,r,day):
     st.markdown(section_header("Dining groups · bills and seat clearance"),unsafe_allow_html=True)
     for g in db.staff_groups(r,day):
@@ -298,6 +317,8 @@ def staff_bills(db,r,day):
                 st.write(f"Order {o['order_number']} · {o['status'].title()} · {amount(o['total_paise'])}")
                 for i in o["items"]:
                     st.caption(f"{i['qty']} × {i['name']} · {amount(i['qty']*i['unit_paise'])}")
+                if g["status"] in ("OPEN","BILL_REQUESTED") and o["payment_status"]=="PENDING":
+                    staff_cancel_form(db,r,o,"bill")
             if g.get("cancelled_orders"):
                 with st.expander("Cancelled orders · not charged"):
                     for o in g["cancelled_orders"]:

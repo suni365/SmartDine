@@ -175,7 +175,9 @@ class DiningStore(Store):
             if prev:
                 saved=self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=?",(request_id,))
                 a=self.one(c,"SELECT allergies,comment FROM order_allergies WHERE order_id=?",(request_id,))
-                if prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment}: raise RuleError("Request already used for another order.")
+                wanted={(mid,n,note.strip()) for mid,values in instructions.items() for n,note in enumerate(values,1) if note.strip()}
+                stored={(x["item_id"],x["portion"],x["instruction"]) for x in self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=?",(request_id,))}
+                if wanted!=stored or prev["group_id"]!=g["id"] or {i["item_id"]:i["qty"] for i in saved}!=cart or a!={"allergies":allergies,"comment":comment}: raise RuleError("Request already used for another order.")
                 return prev
             if g["status"]!="OPEN": raise RuleError("This group's bill is already requested or paid.")
             numbers=self._ticket_numbers(c,g["id"],persist=True)
@@ -217,16 +219,20 @@ class DiningStore(Store):
             a=self.one(c,"SELECT acknowledged_at FROM order_allergies WHERE order_id=?",(oid,))
             if o["status"]!="NEW" or o["payment_status"]!="PENDING" or (a and a["acknowledged_at"]):
                 raise RuleError("The kitchen has already acknowledged or started this order. Please contact staff.")
+            self._cancel_ticket_rows(c,g,oid,True)
+            return True
+
+    def _cancel_ticket_rows(self,c,g,oid,restock):
+        if restock:
             for i in self.rows(c,"SELECT item_id,qty FROM order_items WHERE order_id=? ORDER BY item_id",(oid,)):
                 if self.q(c,"UPDATE menu SET stock=stock+? WHERE id=? AND restaurant_id=?",(i["qty"],i["item_id"],g["restaurant_id"])).rowcount!=1:
                     raise RuleError("Could not restore stock; please contact staff.")
-            ts=now()
-            self.q(c,"INSERT INTO cancelled_group_orders VALUES (?,?,?)",(oid,g["id"],ts))
-            self.q(c,"INSERT INTO closed_checkouts VALUES (?) ON CONFLICT(order_id) DO NOTHING",(oid,))
-            self.q(c,"UPDATE orders SET status='AWAITING_PAYMENT',payment_status='FAILED' WHERE id=?",(oid,))
-            self.q(c,"DELETE FROM dining_group_orders WHERE order_id=?",(oid,))
-            self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,"CANCELLED",ts))
-            return True
+        ts=now()
+        self.q(c,"INSERT INTO cancelled_group_orders VALUES (?,?,?)",(oid,g["id"],ts))
+        self.q(c,"INSERT INTO closed_checkouts VALUES (?) ON CONFLICT(order_id) DO NOTHING",(oid,))
+        self.q(c,"UPDATE orders SET status='AWAITING_PAYMENT',payment_status='FAILED' WHERE id=?",(oid,))
+        self.q(c,"DELETE FROM dining_group_orders WHERE order_id=?",(oid,))
+        self.q(c,"INSERT INTO order_events VALUES (?,?,?,?)",(ident(),oid,"CANCELLED",ts))
 
     def request_bill(self,tid,code,method):
         if method not in ("CASH","ONLINE_TEST"): raise RuleError("Choose a payment method.")

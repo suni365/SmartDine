@@ -5,10 +5,12 @@ DiningStore's token-scoped methods. Never pass the raw store to staff pages.
 """
 import hashlib
 import hmac
+import inspect
 import json
 import re
 import secrets
 import time
+import random
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date
@@ -50,6 +52,20 @@ DIETS = {"UNSPECIFIED": "Not specified", "VEG": "Vegetarian", "NON_VEG": "Non-ve
 _USER = re.compile(r"[a-z0-9][a-z0-9_.-]{2,63}")
 _active_call = ContextVar("v3_staff_call", default=None)
 
+# PostgreSQL asks the client to rerun these: serialization failure and deadlock.
+RETRY_SQLSTATES = ("40001", "40P01")
+MAX_ATTEMPTS = 4
+# Actions that change one record. The named argument identifies it, so the audit
+# snapshot reads only that record, not the restaurant's whole history.
+AUDIT_TARGETS = {
+    "advance": "oid", "acknowledge_allergy": "oid", "cancel_order_by_staff": "oid",
+    "confirm_takeaway_payment": "oid", "advance_service": "request_id",
+    "confirm_cash": "gid", "confirm_payment": "gid", "close_group": "gid",
+}
+LOGIN_WINDOW = 300
+LOGIN_MAX_FAILURES = 5           # per username from one client address
+LOGIN_GLOBAL_MAX_FAILURES = 50   # per username from all addresses together
+
 def password_hash(password, salt=None):
     salt = salt or secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 600_000).hex()
@@ -90,7 +106,8 @@ WRITE_PERMS = {
     "add_table": "tables", "takeaway_point": "tables", "set_capacity": "tables",
     "save_branding": "branding", "advance": "kitchen", "acknowledge_allergy": "kitchen",
     "advance_service": "service", "confirm_cash": "billing", "confirm_payment": "billing",
-    "close_group": "billing", "confirm_takeaway_payment": "billing", "save_role": "users", "save_user": "users",
+    "close_group": "billing", "confirm_takeaway_payment": "billing",
+    "cancel_order_by_staff": ("billing","kitchen"), "save_role": "users", "save_user": "users",
 }
 
 class StaffView:
@@ -115,27 +132,43 @@ class StaffView:
             self._store.authorize(self._rid, self._session, perm)
             if action not in WRITE_PERMS:
                 return getattr(self._store, action)(*args, **kwargs)
-            ctx = _active_call.set((self._rid, self._session, perm, action))
+            method = getattr(self._store, action)
+            target = None
+            if action in AUDIT_TARGETS:
+                target = inspect.signature(method).bind(*args, **kwargs).arguments[AUDIT_TARGETS[action]]
+            ctx = _active_call.set((self._rid, self._session, perm, action, target))
             try:
-                return getattr(self._store, action)(*args, **kwargs)
+                return self._store.run_with_retry(method, *args, **kwargs)
             finally:
                 _active_call.reset(ctx)
         return invoke
 
 class V3Store(DiningStore):
+    def run_with_retry(self, operation, *args, **kwargs):
+        """Rerun a whole, rolled-back transaction after a PostgreSQL conflict."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return operation(*args, **kwargs)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) not in RETRY_SQLSTATES:
+                    raise
+                if attempt == MAX_ATTEMPTS:
+                    raise RuleError("The system is busy. Refresh and try again.") from None
+                time.sleep(0.05 * 2 ** (attempt - 1) + random.random() * 0.05)
+
     @contextmanager
     def tx(self, write=False):
         with super().tx(write) as c:
             call = _active_call.get() if write else None
             if call:
-                rid, session, perms, action = call
+                rid, session, perms, action, target = call
                 if self.url:
                     self.q(c,"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
                 actor = self._authorize(c, rid, session, perms, lock=True)
-                before = self._snapshot(c, rid, action)
+                before = self._snapshot(c, rid, action, target)
             yield c
             if call:
-                after = self._snapshot(c, rid, action)
+                after = self._snapshot(c, rid, action, target)
                 if before != after:
                     old = {k:v for k,v in before.items() if after.get(k) != v}
                     new = {k:v for k,v in after.items() if before.get(k) != v}
@@ -171,7 +204,7 @@ class V3Store(DiningStore):
         self.q(c, "INSERT INTO audit_log VALUES (?,?,?,?,?,?,?,?,?,?)",
                (ident(),r,actor.get("id"),actor.get("display_name","Unknown"),actor.get("role_name","Guest"),action,entity,now(),json.dumps(old or {},ensure_ascii=False),json.dumps(new or {},ensure_ascii=False)))
 
-    def _snapshot(self,c,r,action):
+    def _snapshot(self,c,r,action,target=None):
         # Explicit columns omit passwords, tokens, private allergy text, and photos.
         if action in ("save_user", "save_role"):
             queries = (
@@ -187,16 +220,8 @@ class V3Store(DiningStore):
             queries=(("tables","SELECT t.id,t.label,s.capacity,CASE WHEN p.table_id IS NULL THEN 0 ELSE 1 END AS takeaway FROM dining_tables t LEFT JOIN table_seat_capacity s ON s.table_id=t.id LEFT JOIN takeaway_points p ON p.table_id=t.id WHERE t.restaurant_id=?"),)
         elif action=="save_branding":
             queries=(("branding","SELECT r.id,r.name,b.tagline FROM restaurants r LEFT JOIN restaurant_branding b ON r.id=b.restaurant_id WHERE r.id=?"),)
-        elif action in ("advance","acknowledge_allergy"):
-            queries=(("orders","SELECT o.id,o.status,o.payment_status,a.acknowledged_at FROM orders o LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=?"),)
-        elif action=="advance_service":
-            queries=(("service","SELECT s.id,s.status,s.acknowledged_at,s.resolved_at FROM service_requests s JOIN dining_tables t ON t.id=s.table_id WHERE t.restaurant_id=?"),)
-        elif action in ("confirm_cash","confirm_payment","close_group","confirm_takeaway_payment"):
-            queries=(
-                ("groups","SELECT id,status,payment_method,paid_at FROM dining_groups WHERE restaurant_id=?"),
-                ("orders","SELECT id,status,payment_status,total_paise,paid_at FROM orders WHERE restaurant_id=?"),
-                ("payments","SELECT id,bill_id,method,amount_paise,source FROM payment_entries WHERE restaurant_id=?"),
-            )
+        elif action in AUDIT_TARGETS:
+            return self._target_snapshot(c,r,action,target)
         else: queries=()
         result={f"{kind}:{row['id']}":row for kind,sql in queries for row in self.rows(c,sql,(r,))}
         if action=="save_item":
@@ -208,6 +233,47 @@ class V3Store(DiningStore):
             photo=self.one(c,"SELECT logo_b64 FROM restaurant_branding WHERE restaurant_id=?",(r,))
             if photo: result["logo:"+r]={"sha256":token_hash(photo["logo_b64"])}
         return result
+
+    def _target_snapshot(self,c,r,action,target):
+        order="SELECT o.id,o.status,o.payment_status,o.total_paise,o.paid_at,a.acknowledged_at FROM orders o LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND "
+        payment="SELECT id,bill_id,method,amount_paise,source FROM payment_entries WHERE restaurant_id=? AND bill_type=? AND bill_id=?"
+        if action=="advance_service":
+            queries=(("service","SELECT s.id,s.status,s.acknowledged_at,s.resolved_at FROM service_requests s JOIN dining_tables t ON t.id=s.table_id WHERE t.restaurant_id=? AND s.id=?",(r,target)),)
+        elif action in ("confirm_cash","confirm_payment","close_group"):
+            queries=(
+                ("groups","SELECT id,status,payment_method,paid_at FROM dining_groups WHERE restaurant_id=? AND id=?",(r,target)),
+                ("orders",order+"o.visit_id=?",(r,target)),
+                ("payments",payment,(r,"GROUP",target)),
+            )
+        else:
+            queries=(("orders",order+"o.id=?",(r,target)),)
+            if action=="confirm_takeaway_payment":
+                queries+=(("payments",payment,(r,"ORDER",target)),)
+        return {f"{kind}:{row['id']}":row for kind,sql,args in queries for row in self.rows(c,sql,args)}
+
+    def cancel_order_by_staff(self,r,oid,reason,restock=False):
+        """Cancel an unpaid dine-in ticket; keep it and its items on record."""
+        reason=reason.strip() if isinstance(reason,str) else ""
+        if not 3<=len(reason)<=200: raise RuleError("Enter a cancellation reason (3 to 200 characters).")
+        call=_active_call.get()
+        if not call: raise RuleError("Sign in again.")
+        with self.tx(True) as c:
+            lock=" FOR UPDATE" if self.url else ""
+            link=self.one(c,"SELECT l.group_id FROM dining_group_orders l JOIN orders o ON o.id=l.order_id WHERE o.restaurant_id=? AND o.id=?",(r,oid))
+            if not link: raise RuleError("Only an active dine-in order can be cancelled.")
+            g=self.one(c,"SELECT * FROM dining_groups WHERE id=? AND restaurant_id=?"+lock,(link["group_id"],r))
+            o=self.one(c,"SELECT * FROM orders WHERE id=? AND restaurant_id=?"+lock,(oid,r))
+            if not g or g["status"] not in ("OPEN","BILL_REQUESTED") or o["payment_status"]!="PENDING":
+                raise RuleError("Paid or closed orders cannot be cancelled.")
+            self._ticket_numbers(c,g["id"],persist=True)
+            self._cancel_ticket_rows(c,g,oid,bool(restock))
+            if g["status"]=="BILL_REQUESTED":
+                # The amount changed, so the bill must be requested again.
+                self.q(c,"UPDATE dining_groups SET status='OPEN',payment_method=NULL WHERE id=?",(g["id"],))
+                self.q(c,"DELETE FROM dining_bill_requests WHERE group_id=?",(g["id"],))
+            rid,session,perms,_,_=call
+            self._audit(c,r,self._authorize(c,rid,session,perms),"cancel_reason",oid,
+                        new={"reason":reason,"stock_returned":bool(restock),"kitchen_status":o["status"]})
 
     def _authorize(self,c,r,session,perms=(),lock=False):
         if not session: raise RuleError("Sign in again.")
@@ -221,29 +287,42 @@ class V3Store(DiningStore):
     def authorize(self,r,session,perms=()):
         with self.tx() as c: return self._authorize(c,r,session,perms)
 
-    def login(self,r,username,password):
+    def login(self,r,username,password,source="unknown",recovery_code="",owner_recovery_code=""):
+        """Throttle per username and client address, with a wider backstop.
+
+        An active Owner who also supplies the deployment's recovery code skips
+        the throttle, so other people's wrong guesses cannot lock the Owner out.
+        """
         username=username.strip().lower()
         if not _USER.fullmatch(username) or not isinstance(password,str) or len(password)>1024: return None
+        recovery=bool(owner_recovery_code and len(owner_recovery_code)>=32 and recovery_code
+                      and hmac.compare_digest(recovery_code.encode(),owner_recovery_code.encode()))
         success=None
         with self.tx(True) as c:
             # Serialize login attempts and bootstrap operations per restaurant.
             self.one(c,"SELECT id FROM restaurants WHERE id=?"+(" FOR UPDATE" if self.url else ""),(r,))
             current=int(time.time())
-            key=token_hash(username)
-            limit=self.one(c,"SELECT * FROM staff_login_limits WHERE restaurant_id=? AND username=?",(r,key))
-            failures=limit["failures"] if limit and current-limit["window_start"]<300 else 0
-            if failures>=5: return None
+            keys=((token_hash(username+"|"+str(source)),LOGIN_MAX_FAILURES),
+                  (token_hash(username),LOGIN_GLOBAL_MAX_FAILURES))
+            limits=[]
+            for key,maximum in keys:
+                row=self.one(c,"SELECT * FROM staff_login_limits WHERE restaurant_id=? AND username=?",(r,key))
+                fresh=bool(row and current-row["window_start"]<LOGIN_WINDOW)
+                limits.append((key,maximum,row["window_start"] if fresh else current,row["failures"] if fresh else 0))
             u=self.one(c,"SELECT * FROM staff_users WHERE restaurant_id=? AND username=?",(r,username))
+            owner_recovery=bool(recovery and u and u["role_name"]=="Owner")
+            if not owner_recovery and any(failures>=maximum for _,maximum,_,failures in limits): return None
             valid=password_matches(password,u["password_hash"]) if u else password_matches(password,"0"*32+":"+"0"*64)
             if u and valid and u["active"]:
                 success=secrets.token_urlsafe(32)
                 self.q(c,"DELETE FROM staff_sessions WHERE expires_at<=?",(current,))
                 self.q(c,"INSERT INTO staff_sessions VALUES (?,?,?)",(token_hash(success),u["id"],current+43200))
-                self.q(c,"DELETE FROM staff_login_limits WHERE restaurant_id=? AND username=?",(r,key))
-                self._audit(c,r,u,"sign_in",u["id"])
+                for key,_ in keys:
+                    self.q(c,"DELETE FROM staff_login_limits WHERE restaurant_id=? AND username=?",(r,key))
+                self._audit(c,r,u,"recovery_sign_in" if owner_recovery else "sign_in",u["id"])
             else:
-                start=limit["window_start"] if failures else current
-                self.q(c,"INSERT INTO staff_login_limits VALUES (?,?,?,?) ON CONFLICT(restaurant_id,username) DO UPDATE SET window_start=excluded.window_start,failures=excluded.failures",(r,key,start,failures+1))
+                for key,_,start,failures in limits:
+                    self.q(c,"INSERT INTO staff_login_limits VALUES (?,?,?,?) ON CONFLICT(restaurant_id,username) DO UPDATE SET window_start=excluded.window_start,failures=excluded.failures",(r,key,start,failures+1))
                 # Do not expose whether a username exists or log attempted secret.
                 self._audit(c,r,{"display_name":username,"role_name":"Unauthenticated"},"failed_sign_in")
         return success

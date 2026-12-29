@@ -16,7 +16,7 @@ from v3_store import V3Store, PAGES, DIETS, workspace_permissions
 from business_ai import AIStore
 from ai_ui import copilot_ui
 from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations
-from dining_ui import customer_group, staff_bills, seat_settings
+from dining_ui import customer_group, staff_bills, seat_settings, staff_cancel_form
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today, schema_startup_detail
 from presentation import encode_image, chime, receipt_pdf, instruction_groups
 from login_presentation import login_styles, login_header, login_features
@@ -393,7 +393,7 @@ def track(k, *, inline=False, show_return=True):
             st.error("Invalid or expired order link.")
             return
         if o["status"]=="CANCELLED":
-            st.info("This order was cancelled before kitchen preparation. No payment is due.")
+            st.info("This order was cancelled. No payment is due.")
             if show_return:
                 st.link_button("Return to table menu",base+"?"+urlencode({"table":o["table_token"]}),use_container_width=True)
             return
@@ -446,7 +446,9 @@ def track(k, *, inline=False, show_return=True):
                     b.button("Cancel payment",key=f"cancel_{k}_{attempt}",disabled=busy,use_container_width=True,on_click=queue_payment,args=(k,"cancel"))
             if busy:
                 try:
-                    db.simulate_payment(k,action[1]=="success")
+                    # Cancelling leaves the order pending; it is not a failed payment.
+                    if action[1]!="cancel":
+                        db.simulate_payment(k,action[1]=="success")
                 except Exception as exc:
                     message=str(exc) if isinstance(exc,RuleError) else "Could not confirm the result. Check the order status or retry this payment."
                     st.session_state.payment_error=(k,message)
@@ -778,6 +780,10 @@ def customer(t):
         st.session_state.visit=ident(); st.session_state.orders=[]; st.rerun()
     food_photo_credits()
 
+def client_source():
+    try: return st.context.ip_address or "unknown"
+    except Exception: return "unknown"
+
 def staff_login():
     session=st.session_state.get("staff_session")
     try: actor=db.authorize(rid,session) if session else None
@@ -795,9 +801,10 @@ def staff_login():
             with st.form("staff_login"):
                 username=st.text_input("Username",placeholder="Enter your individual username")
                 password=st.text_input("Password",type="password",placeholder="Enter your password")
+                recovery=st.text_input("Owner recovery code (only if locked out)",type="password") if cfg("OWNER_RECOVERY_CODE") else ""
                 ok=st.form_submit_button("Sign in",type="primary",use_container_width=True)
             if ok:
-                session=db.login(rid,username,password)
+                session=db.run_with_retry(db.login,rid,username,password,client_source(),recovery,cfg("OWNER_RECOVERY_CODE"))
                 if session:
                     st.session_state.staff_session=session
                     st.rerun()
@@ -978,6 +985,8 @@ def kitchen():
             ticket=f"Order {o['order_number']} · " if o.get("order_number") else ""
             st.markdown(f'### {ticket}#{o["id"][:8].upper()}')
             status_badge(o["status"],o["order_type"]=="TAKEAWAY")
+            if o.get("group_id") and o["payment_status"]=="PENDING":
+                staff_cancel_form(db,rid,o,"kitchen")
             if o.get("group_id"):
                 st.caption("Dining group #"+o["group_id"][:8].upper()+" · "+("PAID" if o["payment_status"]=="PAID" else "PAY AFTER DINING"))
             else: st.caption("PAID (TEST)")
