@@ -61,6 +61,7 @@ AUDIT_TARGETS = {
     "advance": "oid", "acknowledge_allergy": "oid", "cancel_order_by_staff": "oid",
     "confirm_takeaway_payment": "oid", "advance_service": "request_id",
     "confirm_cash": "gid", "confirm_payment": "gid", "close_group": "gid",
+    "set_stock": "item_id", "save_item": "item_id",
 }
 LOGIN_WINDOW = 300
 LOGIN_MAX_FAILURES = 5           # per username from one client address
@@ -98,7 +99,7 @@ READ_PERMS = {
     "table_totals": ("billing",), "paid_orders": ("billing",),
     "service_queue": ("service",), "categories": ("menu",),
     "staff_roles": ("users",), "staff_users": ("users",),
-    "audit_entries": ("audit",), "payment_summary": ("overview", "billing"),
+    "audit_entries": ("audit",), "audit_filters": ("audit",), "menu_photos": ("menu",), "payment_summary": ("overview", "billing"),
     "collection_breakdown": ("billing",), "pending_takeaways": ("billing",),
 }
 WRITE_PERMS = {
@@ -135,7 +136,9 @@ class StaffView:
             method = getattr(self._store, action)
             target = None
             if action in AUDIT_TARGETS:
-                target = inspect.signature(method).bind(*args, **kwargs).arguments[AUDIT_TARGETS[action]]
+                bound=inspect.signature(method).bind(*args, **kwargs)
+                bound.apply_defaults()
+                target=bound.arguments[AUDIT_TARGETS[action]]
             ctx = _active_call.set((self._rid, self._session, perm, action, target))
             try:
                 return self._store.run_with_retry(method, *args, **kwargs)
@@ -211,6 +214,15 @@ class V3Store(DiningStore):
                 ("users", "SELECT id,username,display_name,role_name,active FROM staff_users WHERE restaurant_id=?"),
                 ("roles", "SELECT name AS id,permissions FROM staff_roles WHERE restaurant_id=?"),
             )
+        elif action in ("save_item","set_stock") and target is not None:
+            rows=self.rows(c,"SELECT m.id,m.name,m.category,m.description,m.price_paise,m.stock,m.active,d.diet,d.featured FROM menu m LEFT JOIN menu_item_metadata d ON m.id=d.item_id WHERE m.restaurant_id=? AND m.id=?",(r,target))
+            result={"menu:"+row["id"]:row for row in rows}
+            if action=="save_item" and rows:
+                photo=self.one(c,"SELECT p.image_b64 FROM menu_photos p JOIN menu m ON m.id=p.item_id WHERE m.restaurant_id=? AND m.id=?",(r,target))
+                if photo: result["photo:"+target]={"sha256":token_hash(photo["image_b64"])}
+                pairs=self.rows(c,"SELECT p.recommended_id FROM menu_item_pairs p JOIN menu m ON m.id=p.item_id WHERE m.restaurant_id=? AND m.id=? ORDER BY p.recommended_id",(r,target))
+                if pairs: result["recommendations:"+target]={"items":[p["recommended_id"] for p in pairs]}
+            return result
         elif action in ("save_category","save_item","set_stock"):
             queries = (
                 ("menu", "SELECT m.id,m.name,m.category,m.description,m.price_paise,m.stock,m.active,d.diet,d.featured FROM menu m LEFT JOIN menu_item_metadata d ON m.id=d.item_id WHERE m.restaurant_id=?"),
@@ -387,9 +399,32 @@ class V3Store(DiningStore):
                 self.q(c,"INSERT INTO staff_users VALUES (?,?,?,?,?,?,?)",(user_id,r,username,display_name,role,password_hash(password),int(active)))
             return user_id
 
-    def audit_entries(self,r,limit=500):
+    def audit_entries(self,r,limit=500,offset=0,actor=None,action=None):
+        sql="SELECT * FROM audit_log WHERE restaurant_id=?"
+        params=[r]
+        if actor is not None:
+            sql+=" AND actor_name=?";params.append(actor)
+        if action is not None:
+            sql+=" AND action=?";params.append(action)
+        params.extend((min(2000,max(1,int(limit))),max(0,int(offset))))
         with self.tx() as c:
-            return self.rows(c,"SELECT * FROM audit_log WHERE restaurant_id=? ORDER BY occurred_at DESC,id DESC LIMIT ?",(r,min(2000,max(1,int(limit)))))
+            return self.rows(c,sql+" ORDER BY occurred_at DESC,id DESC LIMIT ? OFFSET ?",params)
+
+    def audit_filters(self,r):
+        with self.tx() as c:
+            actors=self.rows(c,"SELECT DISTINCT actor_name FROM audit_log WHERE restaurant_id=? ORDER BY actor_name",(r,))
+            actions=self.rows(c,"SELECT DISTINCT action FROM audit_log WHERE restaurant_id=? ORDER BY action",(r,))
+        return [a["actor_name"] for a in actors],[a["action"] for a in actions]
+
+    def menu_photos(self,r,item_ids):
+        """Fetch uploaded images only for a small page of restaurant dishes."""
+        ids=list(dict.fromkeys(item_ids))
+        if not ids: return {}
+        if len(ids)>24: raise RuleError("Choose up to 24 dishes at a time.")
+        placeholders=",".join("?" for _ in ids)
+        with self.tx() as c:
+            rows=self.rows(c,"SELECT m.id,p.image_b64 FROM menu m JOIN menu_photos p ON p.item_id=m.id WHERE m.restaurant_id=? AND m.id IN ("+placeholders+")",[r,*ids])
+        return {row["id"]:row["image_b64"] for row in rows}
 
     def categories(self,r):
         with self.tx() as c: return self.rows(c,"SELECT * FROM menu_categories WHERE restaurant_id=? ORDER BY sort_order,name",(r,))

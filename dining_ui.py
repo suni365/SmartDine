@@ -153,8 +153,10 @@ def customer_group(db,t,render_photo,photo_credits):
         else:
             request_id=st.session_state[draftkey]
             draft_prefix=prefix+"_draft_"+g["id"]+"_"+request_id
-            cart=group_menu(db.menu(t["restaurant_id"],available=True,photos=True),draft_prefix,render_photo)
-            menu_names={m["id"]:m["name"] for m in db.menu(t["restaurant_id"],available=True)}
+            restaurant=t["restaurant_id"]
+            items=db.menu(restaurant,available=True)
+            cart=group_menu(items,draft_prefix,render_photo,lambda ids:db.menu_photos(restaurant,ids))
+            menu_names={m["id"]:m["name"] for m in items}
             with st.form(draft_prefix):
                 notes={}
                 if cart:

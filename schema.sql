@@ -204,3 +204,10 @@ CREATE TABLE IF NOT EXISTS ai_usage (
  calls INTEGER NOT NULL DEFAULT 0 CHECK(calls BETWEEN 0 AND 2)
 );
 CREATE INDEX IF NOT EXISTS ai_restaurant_day ON ai_usage(restaurant_id,business_date);
+
+
+-- V3.2: additive indexes for live order, billing and paginated audit reads.
+CREATE INDEX IF NOT EXISTS menu_restaurant_active ON menu(restaurant_id,active);
+CREATE INDEX IF NOT EXISTS orders_restaurant_status_created ON orders(restaurant_id,status,created_at);
+CREATE INDEX IF NOT EXISTS orders_restaurant_visit_day ON orders(restaurant_id,visit_id,business_date);
+CREATE INDEX IF NOT EXISTS audit_restaurant_time_id ON audit_log(restaurant_id,occurred_at,id);

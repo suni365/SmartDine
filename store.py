@@ -266,14 +266,29 @@ class Store:
             return self.one(c,"SELECT * FROM orders WHERE id=?",(request_id,))
 
     def _order_items(self,c,oid):
-        items=self.rows(c,"SELECT * FROM order_items WHERE order_id=?",(oid,))
-        notes=self.rows(c,"SELECT item_id,portion,instruction FROM order_item_instructions WHERE order_id=? ORDER BY portion",(oid,))
-        by_item={}
-        for note in notes:
-            by_item.setdefault(note["item_id"],{})[note["portion"]]=note["instruction"]
-        for item in items:
-            item["instructions"]=[by_item.get(item["item_id"],{}).get(n,"") for n in range(1,item["qty"]+1)]
-        return items
+        return self._order_items_many(c,[oid])[oid]
+
+    def _order_items_many(self,c,order_ids):
+        """Load item details and portion notes in bounded batches.
+
+        Call only with IDs already authorized by the enclosing read/transaction.
+        Avoid two database round trips per ticket on kitchen and owner screens.
+        """
+        ids=list(dict.fromkeys(order_ids))
+        result={oid:[] for oid in ids}
+        for start in range(0,len(ids),100):
+            batch=ids[start:start+100]
+            placeholders=",".join("?" for _ in batch)
+            items=self.rows(c,"SELECT * FROM order_items WHERE order_id IN ("+placeholders+") ORDER BY order_id,item_id",batch)
+            notes=self.rows(c,"SELECT order_id,item_id,portion,instruction FROM order_item_instructions WHERE order_id IN ("+placeholders+") ORDER BY order_id,item_id,portion",batch)
+            by_item={}
+            for note in notes:
+                by_item.setdefault((note["order_id"],note["item_id"]),{})[note["portion"]]=note["instruction"]
+            for item in items:
+                instructions=by_item.get((item["order_id"],item["item_id"]),{})
+                item["instructions"]=[instructions.get(n,"") for n in range(1,item["qty"]+1)]
+                result[item["order_id"]].append(item)
+        return result
 
     def _order_label(self,o):
         o["order_type"]="TAKEAWAY" if o.get("collection_token") else "DINE_IN"
@@ -336,9 +351,10 @@ class Store:
         if day: sql+=" AND business_date=?";params.append(day)
         if active: sql+=" AND status<>'SERVED'"
         orders=self.rows(c,sql+" ORDER BY created_at DESC",params)
+        item_details=self._order_items_many(c,[o["id"] for o in orders])
         for o in orders:
             self._order_label(o)
-            o["items"]=self._order_items(c,o["id"])
+            o["items"]=item_details[o["id"]]
         return orders
     def advance(self,r,oid,expected):
         if expected not in STAGES[:-1]: raise RuleError("Order cannot advance.")

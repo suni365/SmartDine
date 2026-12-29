@@ -55,23 +55,39 @@ def role_users_ui(db,r):
 def audit_ui(db,r):
     st.subheader("Employee activity audit")
     st.caption("Committed staff changes, sign-ins and sign-outs. Passwords and private tokens are never recorded.")
-    records=db.audit_entries(r,1000)
+    actors,actions=db.audit_filters(r)
+    pagekey="audit_page_"+r
+    st.session_state.setdefault(pagekey,0)
+    def reset_page(): st.session_state[pagekey]=0
+    actor=st.selectbox("Filter by user",[None,*actors],format_func=lambda x:x if x is not None else "All users",key=pagekey+"_actor",on_change=reset_page)
+    action=st.selectbox("Filter by action",[None,*actions],format_func=lambda x:x if x is not None else "All actions",key=pagekey+"_action",on_change=reset_page)
+    page_size=50
+    page=int(st.session_state[pagekey])
+    records=db.audit_entries(r,page_size+1,page*page_size,actor,action)
+    has_next=len(records)>page_size
+    records=records[:page_size]
+    a,b=st.columns(2)
+    a.button("Previous page",disabled=page<=0,key=pagekey+"_prev",on_click=lambda:st.session_state.update({pagekey:max(0,page-1)}))
+    b.button("Next page",disabled=not has_next,key=pagekey+"_next",on_click=lambda:st.session_state.update({pagekey:page+1}))
+    st.caption(f"Page {page+1} · Up to {page_size} events. New activity may change page positions.")
     if not records:
-        st.info("No activity recorded.");return
-    actors=["All users",*sorted({x["actor_name"] for x in records})]
-    actor=st.selectbox("Filter by user",actors)
-    actions=["All actions",*sorted({x["action"] for x in records})]
-    action=st.selectbox("Filter by action",actions)
-    selected=[x for x in records if (actor=="All users" or x["actor_name"]==actor) and (action=="All actions" or x["action"]==action)]
-    display=[{"Time (IST)":datetime.fromisoformat(x["occurred_at"]).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y %H:%M:%S"),"User":x["actor_name"],"Role":x["role_name"],"Action":x["action"].replace("_"," ").title(),"Reference":x["entity_id"],"Previous":x["old_value"],"New":x["new_value"]} for x in selected]
-    st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
-    st.download_button("Download audit CSV",pd.DataFrame(display).to_csv(index=False),"smartdine-audit.csv","text/csv")
-    for x in display[:25]:
-        with st.expander(f'{x["Time (IST)"]} · {x["User"]} · {x["Action"]}'):
-            st.write(x["Reference"])
-            st.json(json.loads(x["Previous"]),expanded=False)
-            st.caption("New value")
-            st.json(json.loads(x["New"]),expanded=False)
+        st.info("No matching activity on this page.")
+        return
+    def display_rows(rows):
+        return [{"Time (IST)":datetime.fromisoformat(x["occurred_at"]).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y %H:%M:%S"),"User":x["actor_name"],"Role":x["role_name"],"Action":x["action"].replace("_"," ").title(),"Reference":x["entity_id"],"Previous":x["old_value"],"New":x["new_value"]} for x in rows]
+    display=display_rows(records)
+    st.dataframe(pd.DataFrame([{k:v for k,v in x.items() if k not in ("Previous","New")} for x in display]),hide_index=True,use_container_width=True)
+    choice=st.selectbox("Inspect an event",[None,*range(len(display))],format_func=lambda i:"Select event" if i is None else f'{i+1}. {display[i]["Time (IST)"]} · {display[i]["User"]} · {display[i]["Action"]}',key=pagekey+"_detail")
+    if choice is not None:
+        x=display[choice]
+        st.caption("Previous value")
+        st.json(json.loads(x["Previous"]),expanded=False)
+        st.caption("New value")
+        st.json(json.loads(x["New"]),expanded=False)
+    st.download_button("Download this page (CSV)",pd.DataFrame(display).to_csv(index=False),"smartdine-audit-page.csv","text/csv")
+    if st.checkbox("Prepare larger CSV export (up to 1,000 matching events)",key=pagekey+"_export"):
+        export=display_rows(db.audit_entries(r,1000,0,actor,action))
+        st.download_button("Download matching audit CSV",pd.DataFrame(export).to_csv(index=False),"smartdine-audit.csv","text/csv")
 
 def categories_ui(db,r):
     st.subheader("Menu categories")
@@ -195,7 +211,13 @@ def recommendations(items,cart,prefix,on_add):
         a.write(f"**{dish['name']}** · {money(dish['price_paise'])}")
         b.button("Add side +",key=prefix+"_upsell_"+mid,on_click=on_add,args=(mid,),use_container_width=True)
 
-def group_menu(items,prefix,render_photo):
+def menu_page(items,prefix,page_size=12):
+    if len(items)<=page_size: return items
+    pages=(len(items)+page_size-1)//page_size
+    page=st.selectbox("Menu page",list(range(pages)),format_func=lambda n:f"Page {n+1} of {pages}",key=prefix+"_menu_page")
+    return items[page*page_size:(page+1)*page_size]
+
+def group_menu(items,prefix,render_photo,load_photos=None):
     """Cart lives independently of visible widget state, including hidden categories."""
     cartkey=prefix+"_cart"
     cart=st.session_state.setdefault(cartkey,{})
@@ -210,6 +232,10 @@ def group_menu(items,prefix,render_photo):
     st.markdown(f"**🛒 {sum(cart.values())} item(s) · {money(sum(lookup[k]['price_paise']*q for k,q in cart.items()))}**")
     visible=filtered_menu(items,prefix)
     if not visible: st.info("No dishes match. Try another category or filter.")
+    visible=menu_page(visible,prefix)
+    if load_photos:
+        images=load_photos([m["id"] for m in visible])
+        visible=[dict(m,image_b64=images.get(m["id"])) for m in visible]
     last=None
     for m in visible:
         if last!=m["category"]:

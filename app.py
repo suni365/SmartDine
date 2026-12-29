@@ -15,10 +15,10 @@ from dining import DiningStore
 from v3_store import V3Store, PAGES, DIETS, workspace_permissions
 from business_ai import AIStore
 from ai_ui import copilot_ui
-from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations
+from v3_ui import role_users_ui, audit_ui, categories_ui, payment_dashboard, filtered_menu, dish_details, takeaway_collections, recommendations, menu_page
 from dining_ui import customer_group, staff_bills, seat_settings, staff_cancel_form
 from store import Store, RuleError, STAGES, SERVICE_REASONS, MAX_INSTRUCTION, ident, today, schema_startup_detail
-from presentation import encode_image, chime, receipt_pdf, instruction_groups
+from presentation import encode_image, chime, receipt_pdf, instruction_groups, menu_thumbnail
 from login_presentation import login_styles, login_header, login_features
 from dashboard_presentation import dashboard_styles, performance_header, performance_cards, feature_card, FEATURES
 from analytics_presentation import analytics_styles, analytics_header, sales_summary, sales_chart, stock_summary, stock_row
@@ -508,8 +508,9 @@ DEMO_PHOTOS = {
 }
 
 def photo(m):
-    if m.get("image_b64"):
-        st.markdown(f'<img class="dish-photo" src="data:image/jpeg;base64,{html.escape(m["image_b64"],quote=True)}" alt="{html.escape(m["name"],quote=True)}">',unsafe_allow_html=True)
+    thumb=menu_thumbnail(m.get("image_b64"))
+    if thumb:
+        st.markdown(f'<img class="dish-photo" src="data:image/jpeg;base64,{html.escape(thumb,quote=True)}" alt="{html.escape(m["name"],quote=True)}" loading="lazy">',unsafe_allow_html=True)
         return
     p=DEMO_PHOTOS.get(m["name"].strip().lower())
     if p:
@@ -670,7 +671,7 @@ def customer(t):
     # No timed refresh while guests are typing or choosing quantities.
     # Every user interaction reruns this page and fetches current stock.
     try:
-        items=db.menu(t["restaurant_id"],not locked,photos=True)
+        items=db.menu(t["restaurant_id"],not locked)
     except Exception as exc:
         fail(exc)
         st.button("Retry menu")
@@ -697,6 +698,9 @@ def customer(t):
     visible=filtered_menu([m for m in items if m["id"] in st.session_state.get("checkout_menu_ids",lookup)],"takeaway_"+tkn)
     if not items: st.info("The restaurant has no available dishes right now.")
     elif not visible: st.info("No dishes match your search.")
+    visible=menu_page(visible,"takeaway_"+tkn)
+    images=db.menu_photos(t["restaurant_id"],[m["id"] for m in visible])
+    visible=[dict(m,image_b64=images.get(m["id"])) for m in visible]
     last=None
     for m in visible:
         if last!=m["category"]:
@@ -1058,7 +1062,7 @@ def billing():
 
 def inventory():
     if "menu" not in st.session_state.staff_permissions:
-        items=db.menu(rid,photos=True)
+        items=db.menu(rid)
         st.subheader("Stock quantities")
         st.markdown(stock_totals(items),unsafe_allow_html=True)
         stock_editor(items)
@@ -1068,10 +1072,12 @@ def inventory():
     st.caption("Stock at zero is automatically hidden from the customer menu. Changes apply to future orders.")
     categories=categories_ui(db,rid)
     st.divider()
-    items=db.menu(rid,photos=True)
+    items=db.menu(rid)
     st.markdown(stock_totals(items),unsafe_allow_html=True)
     chosen=st.selectbox("Select a dish to edit",["new"]+[m["id"] for m in items],format_func=lambda x:"＋ Add a new dish" if x=="new" else next(m["name"]+" · "+str(m["stock"])+" in stock" for m in items if m["id"]==x))
     m=next((m for m in items if m["id"]==chosen),None)
+    if m:
+        m=dict(m,image_b64=db.menu_photos(rid,[m["id"]]).get(m["id"]))
     if not categories:
         st.info("Create a menu category first.");return
     with st.form("item_"+chosen,clear_on_submit=True):

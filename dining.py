@@ -144,14 +144,14 @@ class DiningStore(Store):
 
     def _with_orders(self,c,g):
         g["orders"]=self.rows(c,"SELECT o.*,a.acknowledged_at FROM orders o JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE l.group_id=? ORDER BY o.created_at,o.id",(g["id"],))
-        for o in g["orders"]: o["items"]=self._order_items(c,o["id"])
         g["cancelled_orders"]=self.rows(c,"SELECT o.*,x.cancelled_at FROM orders o JOIN cancelled_group_orders x ON x.order_id=o.id WHERE x.group_id=? ORDER BY x.cancelled_at,o.id",(g["id"],))
-        for o in g["cancelled_orders"]:
-            o["status"]="CANCELLED"
-            o["items"]=self._order_items(c,o["id"])
+        tickets=g["orders"]+g["cancelled_orders"]
+        item_details=self._order_items_many(c,[o["id"] for o in tickets])
+        for o in g["cancelled_orders"]: o["status"]="CANCELLED"
         numbers=self._ticket_numbers(c,g["id"])
-        for o in g["orders"]+g["cancelled_orders"]:
+        for o in tickets:
             o["order_number"]=numbers[o["id"]]
+            o["items"]=item_details[o["id"]]
         g["orders"].sort(key=lambda o:o["order_number"])
         g["cancelled_orders"].sort(key=lambda o:o["order_number"])
         g["total_paise"]=sum(o["total_paise"] for o in g["orders"])
@@ -286,20 +286,28 @@ class DiningStore(Store):
 
     def staff_groups(self,r,day=None):
         with self._read_snapshot() as c:
-            groups=self.rows(c,"SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND (g.status<>'CLOSED' OR g.paid_at IS NOT NULL) ORDER BY g.created_at DESC",(r,))
-            return [self._with_orders(c,g) for g in groups if g["status"]!="CLOSED" or (day and g["paid_at"] and self.one(c,"SELECT id FROM orders WHERE visit_id=? AND business_date=?",(g["id"],day)))]
+            sql="SELECT g.*,t.label FROM dining_groups g JOIN dining_tables t ON t.id=g.table_id WHERE g.restaurant_id=? AND "
+            if day:
+                sql+="(g.status<>'CLOSED' OR (g.paid_at IS NOT NULL AND EXISTS (SELECT 1 FROM orders o WHERE o.restaurant_id=g.restaurant_id AND o.visit_id=g.id AND o.business_date=?)))"
+                params=(r,day)
+            else:
+                sql+="g.status<>'CLOSED'"
+                params=(r,)
+            groups=self.rows(c,sql+" ORDER BY g.created_at DESC",params)
+            return [self._with_orders(c,g) for g in groups]
 
     def kitchen_orders(self,r):
         with self._read_snapshot() as c:
             orders=self.rows(c,"SELECT o.*,t.label,p.collection_token,l.group_id,a.allergies,a.comment,a.acknowledged_at FROM orders o JOIN dining_tables t ON t.id=o.table_id LEFT JOIN takeaway_order_tokens p ON p.order_id=o.id LEFT JOIN dining_group_orders l ON l.order_id=o.id LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.status IN ('NEW','PREPARING','READY') AND (o.payment_status='PAID' OR l.group_id IS NOT NULL) ORDER BY o.created_at",(r,))
             numbers={}
+            item_details=self._order_items_many(c,[o["id"] for o in orders])
             for o in orders:
                 gid=o.get("group_id")
                 if gid:
                     if gid not in numbers: numbers[gid]=self._ticket_numbers(c,gid)
                     o["order_number"]=numbers[gid][o["id"]]
                 self._order_label(o)
-                o["items"]=self._order_items(c,o["id"])
+                o["items"]=item_details[o["id"]]
                 o["allergies"]=json.loads(o["allergies"] or "[]")
             return orders
 
@@ -317,11 +325,12 @@ class DiningStore(Store):
             pending=self.rows(c,"SELECT o.*,t.label,l.group_id,g.status AS bill_status FROM orders o JOIN dining_group_orders l ON l.order_id=o.id JOIN dining_groups g ON g.id=l.group_id JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND o.payment_status='PENDING' AND g.status IN ('OPEN','BILL_REQUESTED') ORDER BY o.created_at,o.id",(r,))
             cancelled=self.rows(c,"SELECT o.*,t.label,x.group_id,x.cancelled_at FROM orders o JOIN cancelled_group_orders x ON x.order_id=o.id JOIN dining_tables t ON t.id=o.table_id WHERE o.restaurant_id=? AND x.cancelled_at>=? AND x.cancelled_at<? ORDER BY x.cancelled_at,o.id",(r,start.isoformat(timespec="seconds"),end.isoformat(timespec="seconds")))
             numbers={}
+            item_details=self._order_items_many(c,[o["id"] for o in pending+cancelled])
             for o in pending+cancelled:
                 gid=o["group_id"]
                 if gid not in numbers: numbers[gid]=self._ticket_numbers(c,gid)
                 o["order_number"]=numbers[gid][o["id"]]
-                o["items"]=self._order_items(c,o["id"])
+                o["items"]=item_details[o["id"]]
             for o in cancelled: o["status"]="CANCELLED"
             stats.update(pending_records=pending,pending_total=sum(o["total_paise"] for o in pending),
                          pending_groups=len({o["group_id"] for o in pending}),

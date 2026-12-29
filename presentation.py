@@ -4,6 +4,7 @@ import io
 import math
 import struct
 import wave
+from functools import lru_cache
 from PIL import Image, ImageOps, UnidentifiedImageError
 from xml.sax.saxutils import escape
 from reportlab.lib import colors
@@ -29,6 +30,29 @@ def encode_image(raw, max_size=(960,720)):
             return base64.b64encode(buf.getvalue()).decode("ascii")
     except (ValueError,OSError,UnidentifiedImageError,Image.DecompressionBombError):
         raise RuleError("This image could not be read. Use a valid JPG, PNG or WEBP under 20 megapixels.") from None
+
+def menu_thumbnail(image_b64):
+    """Produce a bounded display JPEG without altering the stored original."""
+    if not isinstance(image_b64,str) or not image_b64 or len(image_b64)>2_000_000:
+        return None
+    return _menu_thumbnail(image_b64)
+
+@lru_cache(maxsize=32)
+def _menu_thumbnail(image_b64):
+    try:
+        raw=base64.b64decode(image_b64,validate=True)
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format not in ("JPEG","PNG","WEBP") or img.width*img.height>20_000_000:
+                return None
+            if img.format=="JPEG" and img.width<=480 and img.height<=360 and len(raw)<=100_000:
+                return image_b64
+            img=ImageOps.exif_transpose(img)
+            img.thumbnail((480,360))
+            buf=io.BytesIO()
+            img.convert("RGB").save(buf,format="JPEG",quality=75,optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except (ValueError,OSError,Image.DecompressionBombError):
+        return None
 
 def chime(service=False,repeat=False):
     buf=io.BytesIO()
