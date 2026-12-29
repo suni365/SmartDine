@@ -115,7 +115,7 @@ class StaffView:
             self._store.authorize(self._rid, self._session, perm)
             if action not in WRITE_PERMS:
                 return getattr(self._store, action)(*args, **kwargs)
-            ctx = _active_call.set((self._rid, self._session, perm, action))
+            ctx = _active_call.set((self._rid, self._session, perm, action, args, kwargs))
             try:
                 return getattr(self._store, action)(*args, **kwargs)
             finally:
@@ -128,14 +128,14 @@ class V3Store(DiningStore):
         with super().tx(write) as c:
             call = _active_call.get() if write else None
             if call:
-                rid, session, perms, action = call
+                rid, session, perms, action, args, kwargs = call
                 if self.url:
                     self.q(c,"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
                 actor = self._authorize(c, rid, session, perms, lock=True)
-                before = self._snapshot(c, rid, action)
+                before = self._snapshot(c, rid, action, args, kwargs)
             yield c
             if call:
-                after = self._snapshot(c, rid, action)
+                after = self._snapshot(c, rid, action, args, kwargs)
                 if before != after:
                     old = {k:v for k,v in before.items() if after.get(k) != v}
                     new = {k:v for k,v in after.items() if before.get(k) != v}
@@ -188,7 +188,14 @@ class V3Store(DiningStore):
         elif action=="save_branding":
             queries=(("branding","SELECT r.id,r.name,b.tagline FROM restaurants r LEFT JOIN restaurant_branding b ON r.id=b.restaurant_id WHERE r.id=?"),)
         elif action in ("advance","acknowledge_allergy"):
-            queries=(("orders","SELECT o.id,o.status,o.payment_status,a.acknowledged_at FROM orders o LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=?"),)
+            # Order workflows affect exactly one order. Snapshot that row only,
+            # rather than scanning every order belonging to the restaurant.
+            order_id = kwargs.get("oid") or kwargs.get("order_id")
+            if order_id is None and len(args) > 1:
+                order_id = args[1]
+            if order_id is None:
+                raise RuleError("Order audit requires an order ID.")
+            queries=(("orders","SELECT o.id,o.status,o.payment_status,a.acknowledged_at FROM orders o LEFT JOIN order_allergies a ON a.order_id=o.id WHERE o.restaurant_id=? AND o.id=?"),)
         elif action=="advance_service":
             queries=(("service","SELECT s.id,s.status,s.acknowledged_at,s.resolved_at FROM service_requests s JOIN dining_tables t ON t.id=s.table_id WHERE t.restaurant_id=?"),)
         elif action in ("confirm_cash","confirm_payment","close_group","confirm_takeaway_payment"):
@@ -198,7 +205,7 @@ class V3Store(DiningStore):
                 ("payments","SELECT id,bill_id,method,amount_paise,source FROM payment_entries WHERE restaurant_id=?"),
             )
         else: queries=()
-        result={f"{kind}:{row['id']}":row for kind,sql in queries for row in self.rows(c,sql,(r,))}
+        result={f"{kind}:{row['id']}":row for kind,sql in queries for row in self.rows(c,sql,(r, order_id) if action in ("advance", "acknowledge_allergy") else (r,))}
         if action=="save_item":
             photos=self.rows(c,"SELECT m.id,p.image_b64 FROM menu m JOIN menu_photos p ON p.item_id=m.id WHERE m.restaurant_id=?",(r,))
             for row in photos: result["photo:"+row["id"]]={"sha256":token_hash(row["image_b64"])}
